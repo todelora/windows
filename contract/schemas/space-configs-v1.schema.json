@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://heygenda.com/schemas/space-configs-v1.schema.json",
+  "title": "Todelora Space configuration (v1)",
+  "description": "One enabled Todelora Space (BL-091, ADR 0010): a dashboard over the one task engine, private to its owner like tags. A task belongs to the Space exactly when it has a live tag_link (not removed) to tagId; there are no copies of tasks and no separate sync channel. Predefined Spaces have the derived id 'sp_' + template, so two devices enabling the same Space offline converge. Only the six free templates (contract/fixtures/space-templates-v1.json) can be enabled; kind is set by the server from the template. tagId and every category tagId must name live tags of the owner in the same space; a tag maps at most one live Space, and a tag referenced here cannot be deleted (TAG_IN_USE). Disabling is state=archived (nothing is deleted); deleting the Space deletes its space_items, never its tags, tag links or tasks; enabling it again revives the configuration as the next version (deleted items stay deleted). Progress views are optional (showProgress, default false); there are no streaks or scores.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "template", "tagId"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^sp_[a-z_]{1,40}$", "description": "'sp_' + template." },
+    "template": { "type": "string", "enum": ["my_life", "goals", "home", "health", "family", "my_year"] },
+    "kind": { "type": "string", "enum": ["free", "premium", "private"], "description": "Set by the server from the template; premium and private are reserved." },
+    "name": { "type": ["string", "null"], "minLength": 1, "maxLength": 64, "description": "Optional display name; null shows the localized template name." },
+    "tagId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$", "description": "The mapping tag: tasks with a live link to it are in the Space." },
+    "categories": {
+      "type": "array",
+      "maxItems": 20,
+      "default": [],
+      "description": "Category tags. Keys are the template's categories or custom_<name>; keys and tags are distinct and differ from tagId. A task may carry several category tags; rollups count each task once.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "tagId"],
+        "properties": {
+          "key": { "type": "string", "pattern": "^(?:[a-z0-9_]{1,40}|custom_[a-z0-9_]{1,32})$" },
+          "tagId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" }
+        }
+      }
+    },
+    "state": { "type": "string", "enum": ["active", "archived"], "default": "active" },
+    "pinned": { "type": "boolean", "default": false, "description": "Shown in the main navigation next to My Day (which is never removable)." },
+    "position": { "type": "number", "default": 0, "description": "Order among pinned Spaces." },
+    "showProgress": { "type": "boolean", "default": false },
+    "onboardingCompletedUtc": { "type": "string", "format": "date-time", "description": "Set when the first-open poster was dismissed; it is shown once per user." },
+    "createdUtc": { "type": "string", "format": "date-time" },
+    "modifiedUtc": { "type": "string", "format": "date-time" }
+  }
+}

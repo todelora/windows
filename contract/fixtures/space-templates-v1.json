@@ -1,0 +1,107 @@
+{
+  "templates": [
+    {
+      "id": "my_life",
+      "kind": "free",
+      "categories": [
+        "wishes",
+        "experiences",
+        "hobbies",
+        "books",
+        "entertainment",
+        "rest"
+      ],
+      "itemTypes": [
+        "reflection"
+      ],
+      "pressureFree": true,
+      "sensitive": false
+    },
+    {
+      "id": "goals",
+      "kind": "free",
+      "categories": [
+        "personal",
+        "financial",
+        "learning",
+        "fitness"
+      ],
+      "itemTypes": [
+        "goal",
+        "milestone",
+        "metric",
+        "measurement",
+        "reflection"
+      ],
+      "pressureFree": false,
+      "sensitive": false
+    },
+    {
+      "id": "home",
+      "kind": "free",
+      "categories": [
+        "cleaning",
+        "maintenance",
+        "repairs",
+        "shopping",
+        "bills"
+      ],
+      "itemTypes": [
+        "routine"
+      ],
+      "pressureFree": false,
+      "sensitive": false
+    },
+    {
+      "id": "health",
+      "kind": "free",
+      "categories": [
+        "appointments",
+        "routines",
+        "preventive_checks",
+        "rest"
+      ],
+      "itemTypes": [
+        "routine"
+      ],
+      "pressureFree": false,
+      "sensitive": true
+    },
+    {
+      "id": "family",
+      "kind": "free",
+      "categories": [
+        "shared_chores",
+        "children",
+        "shopping",
+        "celebrations"
+      ],
+      "itemTypes": [
+        "routine",
+        "milestone"
+      ],
+      "pressureFree": false,
+      "sensitive": false
+    },
+    {
+      "id": "my_year",
+      "kind": "free",
+      "categories": [
+        "personal_wishes",
+        "travel",
+        "health",
+        "family",
+        "career",
+        "home_finance"
+      ],
+      "itemTypes": [
+        "goal",
+        "milestone",
+        "reflection"
+      ],
+      "pressureFree": false,
+      "sensitive": false
+    }
+  ],
+  "version": 1
+}

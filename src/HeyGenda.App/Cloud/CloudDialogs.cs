@@ -110,6 +110,7 @@ public static class CloudDialogs
             page.Children.Add(Dialogs.ButtonRow(
                 Dialogs.Primary("Sync now", async () => { status.Text = "Syncing…"; await cloud.SyncAsync(); await Redraw(); }),
                 Dialogs.Button("Pause", async () => { await cloud.PauseAsync(); await Redraw(); })));
+            await SyncScheduleUi.AddAsync(page, cloud); // adaptive sync preference (BL-098)
             if (cloud.Engine is { } syncEngine)
             {
                 var choice = await syncEngine.LegacyTaskFilesChoiceAsync();

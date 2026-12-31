@@ -31,6 +31,8 @@ public sealed class ScriptedCloud : HttpMessageHandler
     public Dictionary<string, byte[]> Files { get; } = [];
     /// <summary>Status answered to task-file uploads (201 stores the file).</summary>
     public HttpStatusCode FileUploadStatus { get; set; } = HttpStatusCode.Created;
+    /// <summary>Answers a request before the scripted routes (null: not handled), e.g. adaptive sync endpoints.</summary>
+    public Func<HttpRequestMessage, string?, HttpResponseMessage?>? Extra { get; set; }
 
     public static HttpResponseMessage Json(string body, HttpStatusCode code = HttpStatusCode.OK) =>
         new(code) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
@@ -66,6 +68,12 @@ public sealed class ScriptedCloud : HttpMessageHandler
             throw new HttpRequestException("offline");
         var path = request.RequestUri!.PathAndQuery;
         Paths.Add(path);
+        if (Extra is not null)
+        {
+            var text = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
+            if (Extra(request, text) is { } answer)
+                return answer;
+        }
         if (path.StartsWith("/v1/sync/bootstrap", StringComparison.Ordinal))
             return Json($$"""{"items":{{BootstrapItems}},"cursor":"c1"}""");
         if (path.StartsWith("/v1/sync/push", StringComparison.Ordinal))

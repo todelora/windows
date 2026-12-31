@@ -679,8 +679,22 @@ public sealed class TaskBoard
             throw new TodoStorageException("The change could not be saved, so nothing was changed. " + ex.Message, ex);
         }
 
+        var written = LocalTaskWritten is null ? null
+            : changes.UpsertTasks.Select(t => (Before: FindTask(t.Id)?.Clone(), After: (TodoTask?)t))
+                .Concat(changes.DeleteTasks.Select(id => (Before: FindTask(id)?.Clone(), After: (TodoTask?)null))).ToList();
         ApplyToMemory(changes);
+        if (written is not null)
+        {
+            foreach (var (before, after) in written)
+                LocalTaskWritten?.Invoke(before, after is null ? null : FindTask(after.Id));
+        }
     }
+
+    /// <summary>
+    /// A local write of one task (before, after; null for created or deleted), raised after it was saved. Cloud Sync
+    /// uses it to remember when each field was edited here (adaptive sync, BL-098). Remote changes do not raise it.
+    /// </summary>
+    public event Action<TodoTask?, TodoTask?>? LocalTaskWritten;
 
     /// <summary>
     /// Applies changes that came from Todelora Cloud: stored with their server versions and the new cursor in one

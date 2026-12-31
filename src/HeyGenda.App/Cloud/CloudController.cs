@@ -3,28 +3,29 @@ using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using HeyGenda.App.ViewModels;
 using HeyGenda.Core.Cloud;
+using HeyGenda.Core.Cloud.Adaptive;
 using HeyGenda.Core.Mail;
 
 namespace HeyGenda.App.Cloud;
 
 /// <summary>
-/// UI side of the optional Todelora cloud: the To-do status indicator, background Cloud Sync (every few minutes and
-/// shortly after a local change) and the Mail Archive action. Everything here is a no-op until the user signs in and
-/// turns Cloud Sync on; local work never waits for the network.
+/// UI side of the optional Todelora cloud: the To-do status indicator, background Cloud Sync and the Mail Archive
+/// action. The schedule is <see cref="AdaptiveSyncDriver"/> (adaptive sync, BL-098: the server's policy while it offers
+/// one, otherwise every few minutes and shortly after a local change). Everything here is a no-op until the user signs
+/// in and turns Cloud Sync on; local work never waits for the network.
 /// </summary>
 public sealed partial class CloudController : ObservableObject
 {
     private readonly AppServices _services;
-    private readonly DispatcherTimer _periodic = new();
-    private readonly DispatcherTimer _soon = new() { Interval = TimeSpan.FromSeconds(4) };
+    private readonly AdaptiveSyncDriver? _adaptive;
     private bool _enabled;
 
     public CloudController(AppServices services)
     {
         _services = services;
-        _periodic.Interval = TimeSpan.FromMinutes(Math.Clamp(services.Config.Cloud.SyncMinutes, 1, 120));
-        _periodic.Tick += async (_, _) => await SyncAsync();
-        _soon.Tick += async (_, _) => { _soon.Stop(); await SyncAsync(); };
+        if (Engine is not null && services.CloudApi is { } api && services.TaskStore is { } syncStore)
+            _adaptive = new AdaptiveSyncDriver(Engine, syncStore, api, new HeyGenda.Core.Ports.SystemClock(), async () => await SyncAsync(),
+                TimeSpan.FromMinutes(Math.Clamp(services.Config.Cloud.SyncMinutes, 1, 120)));
         if (Engine is not null)
         {
             Engine.StatusChanged += _ => Raise();
@@ -50,6 +51,9 @@ public sealed partial class CloudController : ObservableObject
         Track(HeyGenda.Core.Telemetry.UsageEvent.RegistrationDone(createdAccount));
     }
     public CloudSyncEngine? Engine => _services.CloudSync;
+
+    /// <summary>The adaptive sync schedule (null without a cloud).</summary>
+    public AdaptiveSyncDriver? Adaptive => _adaptive;
     public ICloudSyncStore? Store => _services.TaskStore;
     public bool Available => Engine is not null;
     /// <summary>Cloud Sync is set up and on.</summary>
@@ -140,11 +144,11 @@ public sealed partial class CloudController : ObservableObject
             _enabled = await Engine.EnabledAsync();
             await Engine.WarmTaskFileStateAsync();
             Raise();
-            if (_enabled)
-            {
-                _periodic.Start();
+            AttachWindow(System.Windows.Application.Current?.MainWindow);
+            if (_enabled && _adaptive is not null)
+                _adaptive.Start(); // heartbeat and sync at once
+            else if (_enabled)
                 await SyncAsync();
-            }
         }
         catch (Exception ex)
         {
@@ -179,10 +183,36 @@ public sealed partial class CloudController : ObservableObject
         }
     }
 
+    private bool _windowAttached;
+
+    /// <summary>
+    /// Foreground presence for adaptive sync: activation and restore register this window (and sync when it comes back
+    /// from the background), minimizing and closing send a background heartbeat. Only listens to the window.
+    /// </summary>
+    private void AttachWindow(System.Windows.Window? window)
+    {
+        if (window is null || _adaptive is null || _windowAttached)
+            return;
+        _windowAttached = true;
+        var minimized = window.WindowState == System.Windows.WindowState.Minimized;
+        window.Activated += (_, _) => _adaptive.Activated();
+        window.StateChanged += (_, _) =>
+        {
+            var now = window.WindowState == System.Windows.WindowState.Minimized;
+            if (now && !minimized)
+                _adaptive.Backgrounded();
+            else if (!now && minimized)
+                _adaptive.Activated(restored: true);
+            minimized = now;
+        };
+        window.Closing += (_, _) => _ = _adaptive.ClosingAsync(TimeSpan.FromSeconds(2));
+    }
+
     public async Task<SyncStatus?> SyncAsync()
     {
         if (Engine is null)
             return null;
+        var started = DateTimeOffset.UtcNow;
         try
         {
             await RefreshEndpointsAsync(force: false);
@@ -198,6 +228,7 @@ public sealed partial class CloudController : ObservableObject
         }
         finally
         {
+            _adaptive?.Synced(started);
             Raise();
         }
     }
@@ -207,7 +238,7 @@ public sealed partial class CloudController : ObservableObject
         var status = await Engine!.EnableAsync(tenantId);
         _enabled = await Engine.EnabledAsync();
         if (_enabled)
-            _periodic.Start();
+            _adaptive?.Start();
         Raise();
         await RefreshAttachmentAccessAsync();
         return status;
@@ -280,9 +311,11 @@ public sealed partial class CloudController : ObservableObject
 
     public async Task PauseAsync()
     {
+        if (_adaptive is not null)
+            await _adaptive.ClosingAsync(TimeSpan.FromSeconds(2));
+        _adaptive?.Stop();
         await Engine!.PauseAsync();
         _enabled = false;
-        _periodic.Stop();
         Raise();
     }
 
@@ -292,10 +325,12 @@ public sealed partial class CloudController : ObservableObject
         // first when possible; shared lists spec V2.1 §3.5).
         if (_services.SharedListsCache is { } shared && await Account!.UserIdAsync(CancellationToken.None) is { Length: > 0 } user)
             await new HeyGenda.Core.Cloud.SharedListsSync(Account.Api, shared, user).DestroyAsync(CancellationToken.None);
+        if (_adaptive is not null)
+            await _adaptive.ClosingAsync(TimeSpan.FromSeconds(2));
+        _adaptive?.Stop();
         await Account!.LogoutAsync(CancellationToken.None);
         _services.SignIn.SignedIn = false;
         _enabled = false;
-        _periodic.Stop();
         await SyncAsync(); // reports "Sign in to sync" without any request
         await RefreshAttachmentAccessAsync();
     }
@@ -308,10 +343,7 @@ public sealed partial class CloudController : ObservableObject
         {
             // Remote changes also raise Changed but queue nothing; only real local edits schedule a sync.
             if (await Store.PendingCountAsync(CancellationToken.None) > 0)
-            {
-                _soon.Stop();
-                _soon.Start();
-            }
+                _adaptive?.LocalChange();
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

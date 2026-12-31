@@ -46,6 +46,27 @@ Everything is in **Settings → Cloud**. When Cloud Sync is on, a status button 
   - Data from the mail providers (account tasks, provider notes, contacts).
 - **Payments.** Payment is a placeholder: the price list comes from the backend catalog, and upgrades will open from the account page. See todelora/backend `docs/BILLING_SPEC.md`.
 
+## Adaptive sync (BL-098)
+
+Backend ADR 0009 and `docs/runbooks/adaptive-sync.md`. Everything is detected per server, so an older server, or one with the feature switched off, keeps the schedule described above.
+
+| Part | Where |
+| --- | --- |
+| Heartbeat, policy, preference calls, event stream, backoff | `src/HeyGenda.Core/Cloud/Adaptive/` (`AdaptiveSchedule`, `AdaptiveSyncDriver`, `SyncEventStream`, `AdaptiveSyncContracts`) |
+| Edit times per field and item | `TaskEditClocks.cs`; stamped from `TaskBoard.LocalTaskWritten` |
+| Automatic task resolution | `CloudSyncEngine.AutoMutationAsync`, `AppliedAutoAsync` |
+| Window presence (activate, restore, minimize, close) | `src/HeyGenda.App/Cloud/CloudController.cs` |
+| Settings → Cloud → Sync schedule | `src/HeyGenda.App/Cloud/SyncScheduleUi.cs` |
+
+- **Heartbeat.** The app sends `POST /v1/sync/heartbeat` at start, when the window is restored or activated (at most once a minute), and every `heartbeat_interval_seconds` while it is in the foreground. It sends the change cursor, and `changes_pending` starts a pull. Minimizing or closing the window sends `background`. A 404 re-probes after an hour, `capabilities.adaptive: false` after 30 minutes, and a 429 waits for `Retry-After`. `server_time` gives the clock offset that corrects local edit times.
+- **Policy.** The policy is used until `expires_at` and is never stored. With one device the app syncs every `sync_interval_seconds` and keeps uploads for that sync (debounce 0/0). With several devices, or Real-time, it uploads 2–4 s after a change (at most 10 s while edits continue). After a push `sync_hint` it syncs every 30 s for 10 minutes. When the policy expires, the existing schedule (`syncMinutes`, 4 s after a change) applies again.
+- **Events.** `GET /v1/sync/events` is opened only while the policy says `channel: events` and the window is in the foreground. `changes` starts a pull, `policy` a heartbeat, and `revoked` is handled like TENANT_NOT_FOUND. Keepalives count as activity, and 70 s of silence closes the connection. The app reconnects with exponential backoff and jitter, from the `retry` hint (10 s) up to 5 minutes, and pulls after each reconnect. After 429 it uses the heartbeat for at least 10 minutes, and after 404 for 30 minutes.
+- **Automatic task conflicts.** These apply only when the heartbeat reports `capabilities.auto_resolve`.
+  - Task mutations carry `conflict_policy: auto`, `edited_at` (the task's latest local edit) and `field_edited_at` per field or item (`title`, `subtasks/<id>`). The times are stamped when the edit is saved, kept in `sync_meta` (`task_edit_clocks`) through retries and restarts, composed per key while edits share one outbox entry, and forgotten once acknowledged.
+  - A patch contains only the fields that changed since the server copy, so an unchanged field never overrides a newer edit elsewhere. Collections are sent as whole arrays.
+  - The answer is always applied: the merged `record` becomes the local copy (unless the task was edited again meanwhile), and `deleted` deletes it here. No conflict copy and no prompt. Other kinds keep version conflicts.
+- **Preference.** Settings → Cloud → Sync schedule shows Adaptive or Real-time and the interval (5/15/30/60 minutes). It is the `sync.preferences` namespace of the account, saved with `If-Match`; a change made on another device is shown, never overwritten.
+
 ## Configuration
 
 `config.json` → `cloud`: `baseUrl` (default: the API of this build's environment, which means "use signed discovery") and `syncMinutes` (default 5). For development, the environment variable `HEYGENDA_CLOUD_URL` overrides the address, for example `http://127.0.0.1:8080`. A fixed address must belong to the build's environment (or be loopback): a dev build never talks to prod and the reverse.
@@ -65,6 +86,7 @@ With the default address the app learns its endpoints from the signed discovery 
 
 ## Tests
 
+- `tests/HeyGenda.Tests/AdaptiveSyncTests.cs` covers adaptive sync against the same scripted server: policy and fallback, stamping and composition, automatic resolution, event parsing, backoff and the driver.
 - `tests/HeyGenda.Tests/CloudSyncTests.cs` runs against a scripted server and is always run. It covers the merge on enable, merge patches, conflicts, pull safety, restart, plan, access and offline errors, deletes, the HTTPS rule, and entitlements.
 - `tests/HeyGenda.Tests/CloudLiveTests.cs` is opt-in and drives a PC data folder step by step against a running backend devserver:
 

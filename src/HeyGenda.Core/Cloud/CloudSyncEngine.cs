@@ -36,6 +36,25 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
 
     private static readonly JsonSerializerOptions Json = TodoTransfer.CreateOptions();
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Adaptive.TaskEditClocks _editClocks = new(store, clock, board);
+
+    /// <summary>
+    /// The server merges stale task edits itself (heartbeat <c>capabilities.auto_resolve</c>, BL-098): task mutations
+    /// then carry <c>conflict_policy: auto</c> with their original edit times and only the fields that changed, and the
+    /// answer is always applied: no conflict copy, no prompt. Off (older servers): version conflicts as before.
+    /// </summary>
+    public bool AutoResolve { get; set; }
+
+    /// <summary>Server time minus this PC's time (heartbeat), applied to edit times stamped from now on.</summary>
+    public TimeSpan ClockOffset { get => _editClocks.Offset; set => _editClocks.Offset = value; }
+
+    public Adaptive.TaskEditClocks EditClocks => _editClocks;
+
+    /// <summary>A push answered <c>sync_hint</c> (an automatic merge met a concurrent change): shorten the interval for a while.</summary>
+    public event Action<Adaptive.SyncHint>? SyncHintReceived;
+
+    private Adaptive.SyncHint? _runHint;
+    private readonly Dictionary<string, IReadOnlyDictionary<string, DateTimeOffset>> _sentStamps = new(StringComparer.Ordinal);
 
     public SyncStatus Status { get; private set; } = new(SyncState.LocalOnly);
     public event Action<SyncStatus>? StatusChanged;
@@ -211,6 +230,7 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
                 FilesSyncOn = true;
                 if (taskFiles is not null)
                     await FilesSinceAsync(ct).ConfigureAwait(true);
+                _runHint = null;
                 await PushAsync(tenant, ct).ConfigureAwait(true);
                 await PullAsync(tenant, ct).ConfigureAwait(true);
                 await MergeDuplicateTagsAsync(ct).ConfigureAwait(true);
@@ -218,7 +238,13 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
                 await RefreshTaskFileLimitsAsync(tenant, ct).ConfigureAwait(true);
                 // Conflict copies are created while pushing: send them in this same run, not at the next sync.
                 if ((await store.OutboxAsync(ct).ConfigureAwait(true)).Any(i => !i.Attempted))
+                {
+                    _runHint = null;
                     await PushAsync(tenant, ct).ConfigureAwait(true);
+                    // A merge hint from this second push: pull once more now (the run's pull came before it). Never more.
+                    if (_runHint is { PullNow: true })
+                        await PullAsync(tenant, ct).ConfigureAwait(true);
+                }
                 var pending = await store.PendingCountAsync(ct).ConfigureAwait(true);
                 Set(SyncState.Synced, pending > 0 ? $"{pending} changes still waiting" : null, synced: true);
             }
@@ -234,6 +260,10 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
 
         return Status;
     }
+
+    /// <summary>The event stream said <c>revoked</c>: handled exactly like TENANT_NOT_FOUND (sync stops, data stays).</summary>
+    public SyncStatus AccessRevoked() =>
+        Fail(new CloudApiException(404, "TENANT_NOT_FOUND", "You no longer have access to this space."));
 
     private SyncStatus Fail(CloudApiException e)
     {
@@ -263,6 +293,7 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
 
     private async Task PushAsync(string tenant, CancellationToken ct)
     {
+        _sentStamps.Clear();
         var outbox = (await store.OutboxAsync(ct).ConfigureAwait(true))
             .OrderBy(i => Array.IndexOf(CloudKinds.Order, i.EntityType)).ThenBy(i => i.Seq).ToList();
         var versions = await store.VersionsAsync(ct).ConfigureAwait(true);
@@ -273,7 +304,10 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
             var mutation = await MutationForAsync(item, versions.GetValueOrDefault((item.EntityType, item.EntityId)), ct).ConfigureAwait(true);
             if (mutation is null)
             {
-                await store.CompleteAsync(item, null, ct).ConfigureAwait(true); // created and deleted before it ever synced
+                // Created and deleted before it ever synced, or (automatic resolution) nothing the cloud keeps changed.
+                await store.CompleteAsync(item, null, ct).ConfigureAwait(true);
+                if (item.EntityType == CloudKinds.Task)
+                    await _editClocks.DropAsync(item.EntityId, ct).ConfigureAwait(true);
                 continue;
             }
 
@@ -305,6 +339,11 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
         var results = (response["results"] as JsonArray ?? []).OfType<JsonObject>().ToList();
         for (var i = 0; i < results.Count && i < mutations.Count; i++)
             await HandleResultAsync(mutations[i].Item, results[i], ct).ConfigureAwait(true);
+        if (Adaptive.SyncHint.Parse(response["sync_hint"] as JsonObject) is { } hint)
+        {
+            _runHint = hint;
+            SyncHintReceived?.Invoke(hint);
+        }
     }
 
     /// <summary>
@@ -662,7 +701,86 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
             m["changes"] = Diff(version.ServerJson, current);
         }
 
+        if (AutoResolve && item.EntityType == CloudKinds.Task)
+            return await AutoMutationAsync(item, m, current, ct).ConfigureAwait(true);
         return m;
+    }
+
+    /// <summary>
+    /// Automatic resolution (BL-098): the server lets a field changed here win only if this edit is the later one, so a
+    /// patch carries only what this PC changed since the server copy (an unchanged field must never overwrite a newer
+    /// edit from another device); collections go as whole arrays. <c>edited_at</c> is the task's latest local edit and
+    /// <c>field_edited_at</c> the edit of each field or item, both as stamped when the edit was saved. Null: nothing to
+    /// send.
+    /// </summary>
+    private async Task<JsonObject?> AutoMutationAsync(OutboxItem item, JsonObject m, JsonObject? current, CancellationToken ct)
+    {
+        var modified = current?["modifiedUtc"] is JsonValue mv && mv.TryGetValue<DateTimeOffset>(out var at) ? at : (DateTimeOffset?)null;
+        if (m["action"]?.GetValue<string>() == "patch")
+        {
+            var versions = await store.VersionsAsync(ct).ConfigureAwait(true);
+            var changes = AutoDiff(versions.GetValueOrDefault((CloudKinds.Task, item.EntityId))?.ServerJson, current!);
+            if (changes is null)
+                return null;
+            m["changes"] = changes;
+        }
+
+        var whole = await _editClocks.WholeAsync(item.EntityId, modified, ct).ConfigureAwait(true);
+        var stamps = await _editClocks.ForAsync(item.EntityId, ct).ConfigureAwait(true);
+        m["conflict_policy"] = "auto";
+        m["edited_at"] = Adaptive.TaskEditClocks.Format(whole);
+        if (m["changes"] is JsonObject patch)
+        {
+            var fields = new JsonObject();
+            foreach (var (key, stamp) in stamps.Where(p => p.Key != Adaptive.TaskEditClocks.Whole).OrderByDescending(p => p.Value))
+            {
+                var field = key.Split('/')[0];
+                if (patch.ContainsKey(field) && fields.Count < Adaptive.TaskEditClocks.MaxKeys)
+                    fields[key] = Adaptive.TaskEditClocks.Format(stamp);
+            }
+
+            if (fields.Count > 0)
+                m["field_edited_at"] = fields;
+        }
+
+        _sentStamps[item.MutationId] = stamps;
+        return m;
+    }
+
+    /// <summary>
+    /// The fields of <paramref name="current"/> that differ from the server copy (compared through the model, so
+    /// formatting is not an edit; reminder delivery state is per device). Removed fields are null, changed collections
+    /// whole arrays. Null when nothing the cloud keeps changed.
+    /// </summary>
+    public static JsonObject? AutoDiff(string? serverJson, JsonObject current)
+    {
+        if (serverJson is null || JsonSerializer.Deserialize<TodoTask>(serverJson, Json) is not { } baseTask)
+            return (JsonObject)current.DeepClone();
+        var old = Adaptive.TaskEditClocks.Serialize(baseTask);
+        var patch = new JsonObject();
+        foreach (var key in old.Select(p => p.Key).Union(current.Select(p => p.Key)).Where(k => k != "modifiedUtc"))
+        {
+            if (Adaptive.TaskEditClocks.Collections.Contains(key))
+            {
+                var a = Adaptive.TaskEditClocks.Items(key, old[key]);
+                var b = Adaptive.TaskEditClocks.Items(key, current[key]);
+                var same = a.Count == b.Count && a.Keys.SequenceEqual(b.Keys) && a.All(p => JsonNode.DeepEquals(p.Value, b[p.Key]));
+                if (!same)
+                    patch[key] = current[key]?.DeepClone() ?? new JsonArray();
+                continue;
+            }
+
+            var before = old[key] is JsonArray { Count: 0 } ? null : old[key];
+            var after = current[key] is JsonArray { Count: 0 } ? null : current[key];
+            if (!JsonNode.DeepEquals(before, after))
+                patch[key] = current[key]?.DeepClone();
+        }
+
+        if (patch.Count == 0)
+            return null;
+        if (current["modifiedUtc"] is { } modifiedUtc)
+            patch["modifiedUtc"] = modifiedUtc.DeepClone();
+        return patch;
     }
 
     /// <summary>Merge patch from the last server copy: removed fields become null.</summary>
@@ -685,6 +803,9 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
     {
         switch (result["status"]?.GetValue<string>())
         {
+            case "applied" when _sentStamps.Remove(result["mutation_id"]?.GetValue<string>() ?? item.MutationId, out var stamps):
+                await AppliedAutoAsync(item, result, stamps, ct).ConfigureAwait(true);
+                break;
             case "applied":
                 var record = result["record"] as JsonObject;
                 await store.CompleteAsync(item, record is null ? null : VersionOf(item.EntityType, record), ct).ConfigureAwait(true);
@@ -704,6 +825,31 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
                 await store.CompleteAsync(item, null, ct).ConfigureAwait(true);
                 break;
         }
+    }
+
+    /// <summary>
+    /// An automatically resolved task (BL-098): the answer is always applied. The canonical task in <c>record</c> becomes
+    /// this PC's copy (unless it was edited again meanwhile: that edit goes next, on the new base); <c>deleted</c> means
+    /// the task is gone everywhere. The outbox entry is dropped; no conflict copy, no prompt.
+    /// </summary>
+    private async Task AppliedAutoAsync(OutboxItem item, JsonObject result, IReadOnlyDictionary<string, DateTimeOffset> stamps, CancellationToken ct)
+    {
+        var record = result["record"] as JsonObject;
+        var resolution = result["resolution"]?.GetValue<string>();
+        await store.CompleteAsync(item, record is null ? null : VersionOf(item.EntityType, record), ct).ConfigureAwait(true);
+        await _editClocks.ForgetAsync(item.EntityId, stamps, ct).ConfigureAwait(true);
+        if (result["current_deleted"]?.GetValue<bool>() == true || resolution == "deleted")
+        {
+            await ApplyAsync([new JsonObject { ["resource_type"] = item.EntityType, ["action"] = "delete", ["resource_id"] = item.EntityId }], null, ct, force: true).ConfigureAwait(true);
+            await _editClocks.DropAsync(item.EntityId, ct).ConfigureAwait(true);
+            return;
+        }
+
+        if (resolution is null || record is null)
+            return; // nothing concurrent: the record is what this PC sent
+        if ((await store.OutboxAsync(ct).ConfigureAwait(true)).Any(i => i.EntityType == item.EntityType && i.EntityId == item.EntityId))
+            return;
+        await ApplyAsync([new JsonObject { ["resource_type"] = item.EntityType, ["action"] = "upsert", ["resource_id"] = item.EntityId, ["record"] = record.DeepClone() }], null, ct, force: true).ConfigureAwait(true);
     }
 
     private static SyncVersion? VersionOf(string type, JsonObject record) =>

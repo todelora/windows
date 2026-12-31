@@ -2,8 +2,10 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Threading;
 using HeyGenda.App.ViewModels;
 using HeyGenda.Core.Planning;
 
@@ -87,6 +89,11 @@ public static class PlanUi
         CancellationTokenSource? cts = null;
         string? failure = null;
         PlanningException? failed = null;
+        PlanNotice? notice = null; // how the last failed generation is shown (BL-090 safety answers included)
+        var announce = false; // Narrator reads a new notice once, not on every re-render
+        DateTimeOffset? blockedUntil = null; // SAFETY_UNAVAILABLE / SAFETY_COOLDOWN: Retry-After
+        DispatcherTimer? unblock = null;
+        bool Blocked() => blockedUntil is { } until && DateTimeOffset.Now < until;
         var signedIn = false;
         var planGate = false; // the space's plan has no Plan for me (analytics spec §8.1)
         var destination = NewList;
@@ -104,7 +111,7 @@ public static class PlanUi
         topic.TextChanged += (_, _) =>
         {
             if (createButton is not null)
-                createButton.IsEnabled = signedIn && !planGate && topic.Text.Trim().Length > 0 && topic.Text.Length <= PlanningModel.MaxTopic;
+                createButton.IsEnabled = signedIn && !planGate && !Blocked() && topic.Text.Trim().Length > 0 && topic.Text.Length <= PlanningModel.MaxTopic;
             if (placeholder is not null)
                 placeholder.Visibility = topic.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             if (tooLongText is not null)
@@ -128,18 +135,60 @@ public static class PlanUi
             if (failure is null)
                 return null;
             var box = new StackPanel { Margin = new Thickness(0, 4, 0, 8) };
-            var message = failed is { Code: "CLARIFICATION_REQUIRED", Question: { } q } ? $"One more detail: {q} Add it to your text and try again." : failure;
-            var text = Text(message);
-            text.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+            var kind = notice?.Kind ?? PlanNoticeKind.Error;
+            var text = Text(notice?.Message ?? failure);
+            // A refusal, the supportive message and a pause are not the user's mistake: theme text in a panel, not red.
+            text.SetResourceReference(TextBlock.ForegroundProperty, kind == PlanNoticeKind.Error ? "DangerBrush" : "TextBrush");
             AutomationProperties.SetLiveSetting(text, AutomationLiveSetting.Assertive);
+            if (announce)
+            {
+                announce = false;
+                text.Loaded += (_, _) => (UIElementAutomationPeer.FromElement(text) ?? UIElementAutomationPeer.CreatePeerForElement(text))?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            }
             box.Children.Add(text);
+            if (notice?.RetryAt is { } retryAt && Blocked())
+            {
+                var retry = Text(PlanningModel.RetryLine(retryAt, DateTimeOffset.Now, at => at.ToLocalTime().ToString("t", CultureInfo.CurrentCulture)));
+                retry.SetResourceReference(TextBlock.ForegroundProperty, kind == PlanNoticeKind.Error ? "DangerBrush" : "TextBrush");
+                box.Children.Add(retry);
+            }
             if (failed?.Code == "QUOTA_EXCEEDED")
             {
                 if (DateTimeOffset.TryParse(failed.ResetsAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at))
                     box.Children.Add(Text("More plans are available on " + at.ToLocalTime().ToString("f", CultureInfo.CurrentCulture) + ".", muted: true));
                 box.Children.Add(Dialogs.ButtonRow(Dialogs.Button("Usage & limits", () => { window.Close(); Dialogs.ShowSettings(owner, model, UsageSection); })));
             }
-            return box;
+            if (kind == PlanNoticeKind.Error)
+                return box;
+            box.Margin = new Thickness(0);
+            var panelBox = new Border { Child = box, Padding = new Thickness(12, 12, 12, 4), Margin = new Thickness(0, 4, 0, 8), CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1) };
+            panelBox.SetResourceReference(Border.BackgroundProperty, "SubtleBrush");
+            panelBox.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+            return panelBox;
+        }
+
+        void Block(DateTimeOffset until)
+        {
+            blockedUntil = until;
+            unblock?.Stop();
+            var wait = until - DateTimeOffset.Now;
+            unblock = new DispatcherTimer { Interval = wait < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : wait > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : wait };
+            unblock.Tick += (_, _) =>
+            {
+                if (Blocked())
+                    return; // capped at a day: wait for the next tick
+                unblock?.Stop();
+                blockedUntil = null;
+                if (notice?.RetryAt is not null)
+                {
+                    notice = null;
+                    failure = null;
+                    failed = null;
+                }
+                if (window.IsLoaded && !working)
+                    Render();
+            };
+            unblock.Start();
         }
 
         void RenderInput()
@@ -206,7 +255,7 @@ public static class PlanUi
             else
             {
                 var create = Dialogs.Primary("Create my plan", () => Generate(PlanMode.Create, null));
-                create.IsEnabled = signedIn && !planGate && topic.Text.Trim().Length > 0 && topic.Text.Length <= PlanningModel.MaxTopic;
+                create.IsEnabled = signedIn && !planGate && !Blocked() && topic.Text.Trim().Length > 0 && topic.Text.Length <= PlanningModel.MaxTopic;
                 AutomationProperties.SetAutomationId(create, "CreatePlan");
                 createButton = create;
                 footer.Children.Add(Dialogs.Button("Not now", window.Close));
@@ -315,9 +364,9 @@ public static class PlanUi
             panel.Children.Add(Text("Your instruction and the plan as edited above are sent to make a new version; this plan stays until you go on.", 12, muted: true));
             var adjust = Dialogs.Button("Adjust my plan", () => Generate(PlanMode.Refine, instruction.Text));
             adjust.IsEnabled = false;
-            instruction.TextChanged += (_, _) => adjust.IsEnabled = instruction.Text.Trim().Length > 0 && !working;
+            instruction.TextChanged += (_, _) => adjust.IsEnabled = instruction.Text.Trim().Length > 0 && !working && !Blocked();
             var another = Dialogs.Button("Try another plan", () => Generate(PlanMode.Alternative, null));
-            another.IsEnabled = !working;
+            another.IsEnabled = !working && !Blocked();
             panel.Children.Add(Dialogs.ButtonRow(adjust, another));
             if (working)
                 panel.Children.Add(new ProgressBar { IsIndeterminate = true, Height = 4, Margin = new Thickness(0, 4, 0, 8) });
@@ -349,6 +398,7 @@ public static class PlanUi
             {
                 failure = null;
                 failed = null;
+                notice = null;
                 var myDay = destination == MyDay;
                 try
                 {
@@ -375,12 +425,13 @@ public static class PlanUi
 
         async void Generate(PlanMode mode, string? instruction)
         {
-            if (client is null || working)
+            if (client is null || working || Blocked())
                 return;
             var mine = ++generation;
             working = true;
             failure = null;
             failed = null;
+            notice = null;
             cts = new CancellationTokenSource();
             Render();
             var body = PlanningModel.RequestBody(topic.Text.Trim().Length > 0 ? topic.Text : draft?.Title ?? "", (PlanPeriod)Math.Max(0, period.SelectedIndex),
@@ -409,8 +460,13 @@ public static class PlanUi
             {
                 if (mine != generation)
                     return;
+                // The text is kept and nothing is retried automatically (a withheld plan included).
                 failed = ex;
-                failure = PlanningModel.ErrorMessage(ex.Code, ex.Message);
+                notice = PlanningModel.Notice(ex, DateTimeOffset.Now);
+                failure = notice.Message;
+                announce = true;
+                if (notice.RetryAt is { } until)
+                    Block(until);
             }
             catch (OperationCanceledException)
             {
@@ -419,6 +475,7 @@ public static class PlanUi
             catch (Exception) when (mine == generation)
             {
                 failure = "The plan could not be made. Try again.";
+                announce = true;
             }
             finally
             {
@@ -429,7 +486,15 @@ public static class PlanUi
                 }
             }
             if (mine == generation && window.IsLoaded)
+            {
                 Render();
+                if (failure is not null && draft is null)
+                {
+                    // Keyboard focus goes back to the kept text, ready to change; Narrator then reads the notice.
+                    topic.Focus();
+                    topic.CaretIndex = topic.Text.Length;
+                }
+            }
         }
 
         window.Closing += (_, e) =>
@@ -445,6 +510,7 @@ public static class PlanUi
             }
             generation++;
             cts?.Cancel();
+            unblock?.Stop();
         };
         window.Loaded += async (_, _) =>
         {

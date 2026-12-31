@@ -67,6 +67,22 @@ Backend ADR 0009 and `docs/runbooks/adaptive-sync.md`. Everything is detected pe
   - The answer is always applied: the merged `record` becomes the local copy (unless the task was edited again meanwhile), and `deleted` deletes it here. No conflict copy and no prompt. Other kinds keep version conflicts.
 - **Preference.** Settings → Cloud → Sync schedule shows Adaptive or Real-time and the interval (5/15/30/60 minutes). It is the `sync.preferences` namespace of the account, saved with `If-Match`; a change made on another device is shown, never overwritten.
 
+## Private Spaces (BL-094)
+
+Backend ADR 0011 and `docs/runbooks/private-spaces.md` §2. A Private Space is an owner-only Todelora Space of `kind: private` (`PrivateSpaceConfig` in the OpenAPI): an authorized operator assigns it to an address, and the account that proved that address claims it. The app never creates one.
+
+| Part | Where |
+| --- | --- |
+| Claim, once per app start, after the push and before the pull | `CloudSyncEngine.ClaimPrivateSpacesAsync` |
+| Private templates (`todelora`), `IsPrivate`, `TemplateFor`, `IsSensitive` | `src/HeyGenda.Core/Spaces/SpaceModels.cs` (`SpaceRules`) |
+| Restore, export, owner-only privacy | `src/HeyGenda.Core/Spaces/SpaceBoard.cs` |
+| Spaces → Private Spaces, the dashboard and its settings | `src/HeyGenda.App/Spaces/SpacesPane.cs` |
+
+- **Claim.** Once per app start, the sync calls `POST /v1/private-spaces/claim` with the synced space's `X-Tenant-ID`. That is always the personal space, because Cloud Sync uses only that space. The claim is idempotent, so it is safe at every start. The claim provisions the Space's tag and configuration, and the same run's pull brings them. `409 PERSONAL_SPACE_REQUIRED`, `403 ENTITLEMENT_REQUIRED` or `FORBIDDEN` (demo), and `404` from an older server are quiet: no issue is shown and the sync goes on. A network or server error tries again at the next sync. Nothing in the request names an address.
+- **Shown.** The Space shows its `name`. It is pinned next to My Day by default, and it is listed under Spaces → Private Spaces, never among the Spaces that can be turned on. The owner can unpin, move, rename, archive (and restore), export the tasks (a to-do JSON export that imports again) and delete it. Deleting is final. Edits are merge patches, and `template`, `kind` and `tagId` are never changed. A private record the cloud does not have is never sent as a create (`MutationForAsync`, bootstrap).
+- **Unknown templates.** A Private Space of a template this version does not know is shown by its name, with its tasks, read-only. It stays synced and can be deleted.
+- **Tasks and privacy.** Its tasks are ordinary tasks in their lists, My Day and Planned, and each is counted once. A task linked to the Space's tag or one of its category tags is sensitive, like Health, even while the Space is archived: no title or date in reminder previews, and no usage statistics. Plan for me sends only what the person types. Shared lists are separate records, and Windows has no share sheet for tasks.
+
 ## Configuration
 
 `config.json` → `cloud`: `baseUrl` (default: the API of this build's environment, which means "use signed discovery") and `syncMinutes` (default 5). For development, the environment variable `HEYGENDA_CLOUD_URL` overrides the address, for example `http://127.0.0.1:8080`. A fixed address must belong to the build's environment (or be loopback): a dev build never talks to prod and the reverse.

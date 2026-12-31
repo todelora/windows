@@ -23,6 +23,22 @@ public static class TodoDataActions
         Write(model, path, () => TodoTransfer.ExportJson(model.Board!.Snapshot(), model.Board.Now), "Exported tasks and lists as JSON");
     }
 
+    /// <summary>
+    /// Exports a Space's tasks (with their lists and history) as a to-do JSON export that imports again (BL-094: the
+    /// owner of a Private Space can take a copy). Written to a file the person chooses; nothing leaves the PC.
+    /// </summary>
+    public static void ExportSpace(Window owner, TodoViewModel model, HeyGenda.Core.Spaces.SpaceConfig config)
+    {
+        if (model.Spaces is not { } spaces || model.Board is not { } board)
+            return;
+        var name = HeyGenda.Core.Spaces.SpaceRules.DisplayName(config);
+        var safe = string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '-' : c)).Trim();
+        var path = Save(owner, "JSON|*.json", (safe.Length == 0 ? "space" : safe) + "-tasks.json");
+        if (path is null)
+            return;
+        Write(model, path, () => TodoTransfer.ExportJson(spaces.ExportData(config.Id), board.Now), $"Exported the tasks of {name} as JSON");
+    }
+
     public static void ExportCsv(Window owner, TodoViewModel model)
     {
         var path = Save(owner, "CSV|*.csv", "heygenda-tasks.csv");

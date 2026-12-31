@@ -66,15 +66,24 @@ public sealed class SpaceBoard
 
     public SpaceConfig? ForTemplate(string template) => _configs.GetValueOrDefault(SpaceRules.ConfigId(template));
 
-    /// <summary>The Spaces in the main navigation, next to My Day: active and pinned, by position.</summary>
-    public IReadOnlyList<SpaceConfig> Pinned => _configs.Values.Where(c => c.IsActive && c.Pinned && SpaceRules.IsKnown(c))
+    /// <summary>
+    /// The Spaces in the main navigation, next to My Day: active and pinned, by position. A Private Space of a template
+    /// this version does not know is listed too (shown read-only by its name, BL-094).
+    /// </summary>
+    public IReadOnlyList<SpaceConfig> Pinned => _configs.Values.Where(c => c.IsActive && c.Pinned && Readable(c))
         .OrderBy(c => c.Position).ThenBy(c => c.Id, StringComparer.Ordinal).ToList();
 
     /// <summary>Enabled Spaces (active), pinned first, by position.</summary>
-    public IReadOnlyList<SpaceConfig> Active => _configs.Values.Where(c => c.IsActive && SpaceRules.IsKnown(c))
+    public IReadOnlyList<SpaceConfig> Active => _configs.Values.Where(c => c.IsActive && Readable(c))
         .OrderByDescending(c => c.Pinned).ThenBy(c => c.Position).ThenBy(c => c.Id, StringComparer.Ordinal).ToList();
 
-    public static SpaceTemplate? TemplateOf(SpaceConfig config) => SpaceRules.Template(config.Template);
+    /// <summary>The person's Private Spaces (BL-094), archived ones included, by position. Never created on this PC.</summary>
+    public IReadOnlyList<SpaceConfig> PrivateSpaces => _configs.Values.Where(SpaceRules.IsPrivate)
+        .OrderByDescending(c => c.IsActive).ThenBy(c => c.Position).ThenBy(c => c.CreatedUtc, StringComparer.Ordinal).ThenBy(c => c.Id, StringComparer.Ordinal).ToList();
+
+    private static bool Readable(SpaceConfig config) => SpaceRules.IsKnown(config) || SpaceRules.IsPrivate(config);
+
+    public static SpaceTemplate? TemplateOf(SpaceConfig config) => SpaceRules.TemplateFor(config);
 
     /// <summary>
     /// The canonical tasks in a Space: those with a live link to its tag that exist on this PC, each once. A task removed
@@ -96,11 +105,14 @@ public sealed class SpaceBoard
         Active.Where(c => _tags.FindLink(TagRules.LinkId(c.TagId, TagRules.Task, taskId))?.Live == true).ToList();
 
     /// <summary>
-    /// Whether the task is in a sensitive Space (Health): it stays out of analytics, notification previews and
-    /// suggestions. Archived Spaces count too (archiving hides a Space, it does not make its content less private).
+    /// Whether the task is in a sensitive Space (Health or a Private Space, as its own tag or a category's): it stays out
+    /// of analytics, notification previews and suggestions. Archived Spaces count too (archiving hides a Space, it does
+    /// not make its content less private).
     /// </summary>
     public bool IsSensitive(string taskId) =>
-        _configs.Values.Any(c => TemplateOf(c)?.Sensitive == true && _tags.FindLink(TagRules.LinkId(c.TagId, TagRules.Task, taskId))?.Live == true);
+        _configs.Values.Any(c => SpaceRules.IsSensitive(c) && SpaceTags(c).Any(tag => _tags.FindLink(TagRules.LinkId(tag, TagRules.Task, taskId))?.Live == true));
+
+    private static IEnumerable<string> SpaceTags(SpaceConfig config) => config.Categories.Select(c => c.TagId).Prepend(config.TagId);
 
     /// <summary>The items of a Space, of one type or all.</summary>
     public IReadOnlyList<SpaceItem> ItemsOf(string spaceId, string? itemType = null) =>
@@ -128,6 +140,7 @@ public sealed class SpaceBoard
     /// </summary>
     public async Task<SpaceConfig> EnableAsync(string template, string? tagId = null)
     {
+        // Only the free catalogue can be turned on; a Private Space exists only through a claimed assignment (BL-094).
         if (SpaceRules.Template(template) is null)
             throw new SpaceException("This Space is not available.");
         var id = SpaceRules.ConfigId(template);
@@ -193,6 +206,34 @@ public sealed class SpaceBoard
         foreach (var item in changes.DropItems)
             _items.Remove(item);
         Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// Restores an archived Space: active again and back in the navigation. The way back for a Private Space, which is
+    /// never "enabled" (that would be a create).
+    /// </summary>
+    public Task<SpaceConfig> RestoreAsync(string id) =>
+        SaveConfigAsync(Require(id), c => { c.State = SpaceRules.Active; c.Pinned = true; c.Position = NextPosition(); });
+
+    /// <summary>
+    /// The Space's tasks as a to-do export (the format of TodoTransfer, so it can be imported again): its tasks, each once,
+    /// with their lists, the lists' groups and their completion history. Space items are not part of it.
+    /// </summary>
+    public TodoData ExportData(string spaceId)
+    {
+        var all = _tasks.Snapshot();
+        var ids = TasksOf(spaceId).Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+        var tasks = all.Tasks.Where(t => ids.Contains(t.Id)).ToList();
+        var listIds = tasks.Select(t => t.ListId).ToHashSet(StringComparer.Ordinal);
+        var lists = all.Lists.Where(l => listIds.Contains(l.Id)).ToList();
+        var groupIds = lists.Select(l => l.GroupId).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        return new TodoData
+        {
+            Groups = all.Groups.Where(g => groupIds.Contains(g.Id)).ToList(),
+            Lists = lists,
+            Tasks = tasks,
+            History = all.History.Where(h => ids.Contains(h.TaskId)).ToList(),
+        };
     }
 
     public Task<SpaceConfig> SetPinnedAsync(string id, bool pinned) =>
@@ -514,6 +555,11 @@ public sealed class SpaceBoard
             throw new SpaceException("This Space comes from a newer version of Todelora. You can still delete it here.");
         var next = config.Clone();
         change(next);
+        // Never changed here: the cloud refuses a change of a Private Space's template, kind or tag (and a Space's id is its identity).
+        next.Id = config.Id;
+        next.Template = config.Template;
+        next.Kind = config.Kind;
+        next.TagId = config.TagId;
         next.ModifiedUtc = Stamp();
         var changes = new SpaceChangeSet();
         changes.UpsertConfigs.Add(next);

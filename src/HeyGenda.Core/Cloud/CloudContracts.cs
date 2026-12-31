@@ -91,3 +91,6 @@ public interface ICloudSyncStore
 public enum TaskFileTransferState { Queued, Synced, Failed, KeptOnThisPc }
 
 public sealed record TaskFileTransfer(TaskFileTransferState State, string? Error);
+
+/// <summary>One Private Space of the signed-in account, as POST /v1/private-spaces/claim answers it (BL-094). No address.</summary>
+public sealed record ClaimedPrivateSpace(string SpaceConfigId, string DisplayName, string Template, bool New);

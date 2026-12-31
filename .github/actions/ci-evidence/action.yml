@@ -1,0 +1,53 @@
+name: ci-evidence
+description: >-
+  Zips evidence files (reports, screenshots) and attaches them to the rolling "ci-evidence" prerelease, instead of
+  Actions artifact storage (owner decision: no GitHub storage). Assets older than 14 days are deleted on the way.
+  Needs "contents: write"; call it with continue-on-error: true (fork pull requests get a read-only token).
+inputs:
+  name:
+    description: Short name of the evidence; the asset is <run id>-<attempt>-<name>.zip
+    required: true
+  path:
+    description: Files or folders to include, one per line; missing ones are skipped
+    required: true
+  token:
+    description: Token with contents write
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        GH_REPO: ${{ github.repository }}
+        EVIDENCE_NAME: ${{ inputs.name }}
+        EVIDENCE_PATHS: ${{ inputs.path }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+      run: |
+        set -euo pipefail
+        release=ci-evidence
+        asset="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$EVIDENCE_NAME.zip"
+        files=()
+        while IFS= read -r p; do
+          p="${p%$'\r'}"
+          [ -n "$p" ] || continue
+          if [ -e "$p" ]; then files+=("$p"); else echo "Not present, skipped: $p"; fi
+        done <<< "$EVIDENCE_PATHS"
+        if [ "${#files[@]}" -eq 0 ]; then echo "No evidence files to attach."; exit 0; fi
+        out="$RUNNER_TEMP/$asset"
+        rm -f "$out"
+        if command -v zip >/dev/null 2>&1; then zip -qr "$out" "${files[@]}"; else 7z a -tzip -bso0 -bsp0 "$out" "${files[@]}"; fi
+        gh release view "$release" >/dev/null 2>&1 \
+          || gh release create "$release" --prerelease --target "$DEFAULT_BRANCH" \
+               --title "CI evidence (failed runs, 14 days)" \
+               --notes "Evidence of failed CI runs and of manually requested evidence runs (test reports, screenshots, UI gate pictures), one zip per job named <run id>-<attempt>-<job>.zip. Rolling: assets older than 14 days are deleted. Not a product release." \
+          || gh release view "$release" >/dev/null
+        cutoff="$(date -u -d '14 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+        rid="$(gh api "repos/$GH_REPO/releases/tags/$release" --jq .id | tr -d '\r')"
+        gh api --paginate "repos/$GH_REPO/releases/$rid/assets?per_page=100" --jq ".[] | select(.created_at < \"$cutoff\") | .id" | tr -d '\r' |
+          while read -r id; do if [ -n "$id" ]; then gh api -X DELETE "repos/$GH_REPO/releases/assets/$id" && echo "Deleted old asset $id"; fi; done \
+          || echo "::warning::Could not delete the old ci-evidence assets."
+        gh release upload "$release" "$out" --clobber
+        url="https://github.com/$GH_REPO/releases/download/$release/$asset"
+        echo "Evidence: $url"
+        echo "Evidence ($EVIDENCE_NAME): $url" >> "$GITHUB_STEP_SUMMARY"

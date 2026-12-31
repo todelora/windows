@@ -6,6 +6,12 @@ public enum PlanPeriod { Automatic, Today, Tomorrow, Weekend, ThisWeek, None }
 public enum PlanDetail { Quick, Balanced, Detailed }
 public enum PlanMode { Create, Alternative, Refine }
 
+/// <summary>How a failed generation is shown: an error, a neutral refusal, a supportive message, or a pause.</summary>
+public enum PlanNoticeKind { Error, Neutral, Support, Paused }
+
+/// <summary>The message under the form after a failed generation; <see cref="RetryAt"/> disables generating until then.</summary>
+public sealed record PlanNotice(PlanNoticeKind Kind, string Message, DateTimeOffset? RetryAt);
+
 /// <summary>One editable row of the preview. <see cref="Include"/> is the selection, never a completion state.</summary>
 public sealed class PlanDraftTask
 {
@@ -135,8 +141,51 @@ public static class PlanningModel
         "PROVIDER_UNAVAILABLE" or "INVALID_PROVIDER_OUTPUT" => "The plan could not be made this time. Try again; your text is kept.",
         "ACCOUNT_SUSPENDED" => "Plan for me is turned off for this account. Your lists are still available.",
         "PLAN_REQUIRED" => GatePlanBody,
+        // BL-090 (magic-safe-v1): fixed client words, never the server's text, so no rule, category or text is shown.
+        "CONTENT_NOT_ALLOWED" => "Plan for me can help with everyday tasks. Try a different topic.",
+        "OUTPUT_NOT_ALLOWED" => "Plan for me couldn't make a suitable plan for this. Try a different topic; no tasks were created.",
+        "SUPPORT_SUGGESTED" => SupportMessage,
+        "SAFETY_UNAVAILABLE" => "Plan for me is unavailable right now. Your lists are still available.",
+        "SAFETY_COOLDOWN" => "Plan for me is paused for a while on this account. Your tasks and lists are not affected.",
         _ => string.IsNullOrWhiteSpace(fallback) ? "The plan could not be made. Try again." : fallback,
     };
+
+    /// <summary>SUPPORT_SUGGESTED: a supportive message that points to people and crisis lines; no plan is shown.</summary>
+    public const string SupportMessage = "It sounds like you may be going through something hard. You don't have to face it alone: please reach out to someone you trust or a local crisis line. If you are in immediate danger, call your local emergency number.";
+
+    /// <summary>How long to wait when a 429/503 safety answer has no Retry-After.</summary>
+    public static readonly TimeSpan DefaultRetryAfter = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// The message for a failed generation (AL1-SPEC-0020 MAGIC-SAFE-06). The topic is always kept; nothing retries by
+    /// itself. SAFETY_UNAVAILABLE and SAFETY_COOLDOWN pause Plan for me until <see cref="PlanNotice.RetryAt"/>.
+    /// </summary>
+    public static PlanNotice Notice(PlanningException ex, DateTimeOffset now)
+    {
+        var message = ErrorMessage(ex.Code, ex.Message);
+        DateTimeOffset Until() => now + (ex.RetryAfter is { } r && r > TimeSpan.Zero ? r : DefaultRetryAfter);
+        return ex.Code switch
+        {
+            "CONTENT_NOT_ALLOWED" or "OUTPUT_NOT_ALLOWED" => new PlanNotice(PlanNoticeKind.Neutral, message, null),
+            "SUPPORT_SUGGESTED" => new PlanNotice(PlanNoticeKind.Support, message, null),
+            "SAFETY_UNAVAILABLE" => new PlanNotice(PlanNoticeKind.Error, message, Until()),
+            "SAFETY_COOLDOWN" => new PlanNotice(PlanNoticeKind.Paused, message, Until()),
+            "CLARIFICATION_REQUIRED" when ex.Question is { } q => new PlanNotice(PlanNoticeKind.Error, $"One more detail: {q} Add it to your text and try again.", null),
+            _ => new PlanNotice(PlanNoticeKind.Error, message, null),
+        };
+    }
+
+    /// <summary>When Plan for me can be used again: minutes for a short wait, else the local time.</summary>
+    public static string RetryLine(DateTimeOffset at, DateTimeOffset now, Func<DateTimeOffset, string> formatTime)
+    {
+        var minutes = (int)Math.Ceiling((at - now).TotalMinutes);
+        return minutes switch
+        {
+            <= 1 => "You can try again in a minute.",
+            < 60 => $"You can try again in {minutes} minutes.",
+            _ => $"You can try again after {formatTime(at)}.",
+        };
+    }
 
     // The inline unlock banner (analytics spec §8.2): the same words on every client.
     public const string GateAccountTitle = "Unlock Magic with a Todelora account";

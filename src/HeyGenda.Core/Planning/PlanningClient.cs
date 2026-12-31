@@ -4,11 +4,21 @@ using HeyGenda.Core.Cloud;
 namespace HeyGenda.Core.Planning;
 
 /// <summary>A planning failure with the server's code and, for some codes, the extra fields of the error envelope.</summary>
-public sealed class PlanningException(string code, string message, string? question = null, string? resetsAt = null) : Exception(message)
+public sealed class PlanningException(string code, string message, string? question = null, string? resetsAt = null, TimeSpan? retryAfter = null) : Exception(message)
 {
     public string Code { get; } = code;
     public string? Question { get; } = question;
     public string? ResetsAt { get; } = resetsAt;
+    /// <summary>When to try again: the Retry-After header, else the envelope's retry_after_seconds (429/503 answers).</summary>
+    public TimeSpan? RetryAfter { get; } = retryAfter;
+
+    /// <summary>The planning view of a failed API call: the code, the envelope's extra fields and Retry-After.</summary>
+    public static PlanningException From(CloudApiException e)
+    {
+        static string? S(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+        var seconds = e.Error?["retry_after_seconds"] is JsonValue r && r.TryGetValue<int>(out var n) && n >= 0 ? TimeSpan.FromSeconds(n) : (TimeSpan?)null;
+        return new PlanningException(e.Code, e.Message, S(e.Error?["question"]), S(e.Error?["resets_at"]), e.RetryAfter ?? seconds);
+    }
 }
 
 /// <summary>
@@ -40,8 +50,7 @@ public sealed class PlanningClient(CloudAccount account, CloudSyncEngine? sync)
         }
         catch (CloudApiException e)
         {
-            static string? S(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
-            throw new PlanningException(e.Code, e.Message, S(e.Error?["question"]), S(e.Error?["resets_at"]));
+            throw PlanningException.From(e);
         }
     }
 }

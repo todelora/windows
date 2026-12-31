@@ -8,11 +8,13 @@ using HeyGenda.Core.Security;
 namespace HeyGenda.Core.Cloud;
 
 /// <summary>A failed cloud call with the server's stable error code, or NETWORK when the server could not be reached.</summary>
-public sealed class CloudApiException(int status, string code, string message, JsonObject? error = null) : Exception(message)
+public sealed class CloudApiException(int status, string code, string message, JsonObject? error = null, TimeSpan? retryAfter = null) : Exception(message)
 {
     public int Status { get; } = status;
     public string Code { get; } = code;
     public JsonObject? Error { get; } = error;
+    /// <summary>The Retry-After header of a 429 or 503 answer (seconds or an HTTP date), if any.</summary>
+    public TimeSpan? RetryAfter { get; } = retryAfter;
     public bool IsNetwork => Code == "NETWORK";
 }
 
@@ -107,11 +109,22 @@ public sealed class CloudApi
         }
     }
 
-    private static CloudApiException Failure(HttpStatusCode status, JsonObject? body)
+    private static CloudApiException Failure(HttpResponseMessage response, JsonObject? body)
     {
+        var status = response.StatusCode;
         var error = body?["error"] as JsonObject;
         return new CloudApiException((int)status, error?["code"]?.GetValue<string>() ?? $"HTTP_{(int)status}",
-            error?["message"]?.GetValue<string>() ?? $"The request failed ({(int)status}).", error);
+            error?["message"]?.GetValue<string>() ?? $"The request failed ({(int)status}).", error, RetryAfterOf(response));
+    }
+
+    private static TimeSpan? RetryAfterOf(HttpResponseMessage response)
+    {
+        var header = response.Headers.RetryAfter;
+        if (header?.Delta is { } delta)
+            return delta < TimeSpan.Zero ? TimeSpan.Zero : delta;
+        if (header?.Date is { } date)
+            return date - DateTimeOffset.UtcNow is var left && left > TimeSpan.Zero ? left : TimeSpan.Zero;
+        return null;
     }
 
     public async Task<JsonObject> AnonymousAsync(HttpMethod method, string path, JsonNode? body, CancellationToken cancellationToken)
@@ -119,7 +132,7 @@ public sealed class CloudApi
         using var response = await SendAsync(() => Request(method, path, Json(body), null, null), cancellationToken).ConfigureAwait(false);
         var json = await ReadAsync(response, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
-            throw Failure(response.StatusCode, json);
+            throw Failure(response, json);
         return json ?? [];
     }
 
@@ -141,14 +154,14 @@ public sealed class CloudApi
         using var response = await SendAuthorizedAsync(method, path, () => Json(body), tenant, cancellationToken).ConfigureAwait(false);
         var json = await ReadAsync(response, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
-            throw Failure(response.StatusCode, json);
+            throw Failure(response, json);
         return json ?? [];
     }
 
     public static async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
         if (!response.IsSuccessStatusCode)
-            throw Failure(response.StatusCode, await ReadAsync(response, cancellationToken).ConfigureAwait(false));
+            throw Failure(response, await ReadAsync(response, cancellationToken).ConfigureAwait(false));
     }
 
     /// <summary>Rotates the refresh token (one at a time). Null = signed out (revoked, reused or expired).</summary>

@@ -568,12 +568,13 @@ Code: `Core/Cloud/CloudSyncEngine.cs`, `Core/Cloud/CloudContracts.cs` (`ICloudSy
 
 ## 10. Appearance (`LOOK`)
 
-Code: `App/ThemeService.cs`, `App/Themes/{Light,Dark,Controls,Icons}.xaml`, `App/Shell/BackgroundService.cs`, `App/Shell/BackgroundEditor.cs`, `App/Controls/HeyGendaIcon.cs`. Tests: `UiDesignTests`, `LegibilityTests`. Docs: [UI-DESIGN.md](UI-DESIGN.md).
+Code: `App/ThemeService.cs`, `App/Themes/{Light,Dark,Controls,Icons}.xaml`, `App/Shell/BackgroundService.cs`, `App/Shell/BackgroundEditor.cs`, `App/Controls/HeyGendaIcon.cs`, `Core/Layout/ThemeCatalog.cs`, `App/ViewModels/QuickThemes.cs`. Tests: `UiDesignTests`, `LegibilityTests`, `ThemeCatalogTests`. Docs: [UI-DESIGN.md](UI-DESIGN.md).
 
 | ID | Atomic feature | Status | Notes |
 | --- | --- | --- | --- |
 | LOOK-THEME-01 | Light, Dark, or follow Windows | Done | |
 | LOOK-THEME-02 | Edit light and dark colors per token; reset | Done | |
+| LOOK-THEME-03 | Quick theme circles right of search (BL-089): one dark, one light and one colorful theme of the local catalog (`Core/Layout/ThemeCatalog.cs`), picked at random once per launch; applies at once and saves the active theme | Done | `ThemeCatalogTests`. Colorful themes Violet and Teal are curated palettes (not design-system tokens), checked against the same contrast pairs. Hidden below 860 px (search collapses) and under a Windows contrast theme; Settings keeps the full picker. |
 | LOOK-BG-01 | Seven built-in backgrounds or your own PNG, JPEG, WebP (copied and processed locally) | Done | |
 | LOOK-BG-02 | Opacity, blur, desaturation, brightness, overlay, position, fit, live preview; theme-adaptive brightness | Done | |
 | LOOK-ICON-01 | 62 custom stroke icons | Done | |

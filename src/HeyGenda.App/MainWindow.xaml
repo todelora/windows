@@ -223,6 +223,29 @@
         </Popup>
 
         <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+          <!-- Quick theme switching (BL-089): one dark, one light and one colorful theme of the local catalog, picked at
+               launch. Each 36 px circle button shows the theme's color inside a muted outline (3:1 on the header in every
+               theme); the current one also has a ring, and Narrator says "current". Tab enters the group once, arrows move
+               between the circles. Hidden when search collapses to a button and under a Windows contrast theme. -->
+          <ItemsControl ItemsSource="{Binding QuickThemes}" AutomationProperties.Name="Quick themes" Focusable="False" VerticalAlignment="Center"
+                        Margin="0,0,8,0" KeyboardNavigation.TabNavigation="Once" KeyboardNavigation.DirectionalNavigation="Cycle"
+                        Visibility="{Binding ShowQuickThemes, Converter={StaticResource BoolVis}}">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate>
+                <Button Style="{StaticResource IconButton}" CommandParameter="{Binding}"
+                        Command="{Binding DataContext.ApplyQuickThemeCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                        AutomationProperties.Name="{Binding AccessName}" ToolTip="{Binding ToolTip}">
+                  <Grid Width="28" Height="28">
+                    <Ellipse Stroke="{DynamicResource TextBrush}" StrokeThickness="2" Visibility="{Binding IsActive, Converter={StaticResource BoolVis}}"/>
+                    <Ellipse Width="20" Height="20" Fill="{Binding Swatch}" Stroke="{DynamicResource MutedBrush}" StrokeThickness="1.5"/>
+                  </Grid>
+                </Button>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
           <Button Style="{StaticResource IconButton}" Command="{Binding SettingsCommand}" AutomationProperties.Name="Settings" ToolTip="Settings" Margin="0,0,8,0">
             <ui:HeyGendaIcon Kind="Settings" IconSize="20" Foreground="{DynamicResource MutedBrush}"/>
           </Button>

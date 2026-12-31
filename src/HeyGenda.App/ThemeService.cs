@@ -25,7 +25,10 @@ public static class ThemeService
 
     public static void Apply(AppearanceSettings appearance)
     {
-        var light = appearance.Theme switch
+        // A colorful catalog theme (quick theme circles, BL-089) is a complete palette over its base controls; the custom
+        // colors of Settings → Appearance belong to the Light and Dark themes and do not apply to it.
+        var colorful = HeyGenda.Core.Layout.ThemeCatalog.ActiveColorful(appearance);
+        var light = colorful is not null ? colorful.Base == ThemePreference.Light : appearance.Theme switch
         {
             ThemePreference.Light => true,
             ThemePreference.Dark => false,
@@ -33,8 +36,8 @@ public static class ThemeService
         };
         var dictionaries = Application.Current.Resources.MergedDictionaries;
         var palette = Defaults(light);
-        var colors = light ? appearance.LightColors : appearance.DarkColors;
-        foreach (var (key, value) in colors ?? [])
+        var colors = colorful?.Colors ?? (light ? appearance.LightColors : appearance.DarkColors);
+        foreach (var (key, value) in colors ?? new Dictionary<string, string>())
             if (palette[key] is SolidColorBrush && IsHexColor(value))
                 palette[key] = new SolidColorBrush((Color)ColorConverter.ConvertFromString(value));
         // Over a background picture, main panels are 89% opaque: the picture shows in the gaps and faintly behind the
@@ -65,7 +68,11 @@ public static class ThemeService
         Shell.ShellWindow.ApplyCaptionToAll();
         // The picture's brightness adapts to the theme, so it is re-processed when the theme changes.
         (Application.Current.MainWindow as MainWindow)?.ApplyBackground();
+        Applied?.Invoke();
     }
+
+    /// <summary>After every <see cref="Apply"/>: the quick theme circles update which one is current.</summary>
+    public static event Action? Applied;
 
     private static void ApplyHighContrast(ResourceDictionary palette)
     {

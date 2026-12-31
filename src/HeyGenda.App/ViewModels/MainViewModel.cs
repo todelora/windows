@@ -946,7 +946,7 @@ public sealed partial class MainViewModel : ObservableObject
         foreach (var name in new[]
         {
             nameof(ShowNavLabels), nameof(ShowWordmark), nameof(CompactSearch), nameof(ShowSearchBox), nameof(ShowSearchButton), nameof(HasNavOverflow),
-            nameof(ShowStatusLabel), nameof(ShowSecondaryMailActions), nameof(ShowFolderLabels), nameof(FolderTabsAsCombo), nameof(ShowNewLabel),
+            nameof(ShowStatusLabel), nameof(ShowSecondaryMailActions), nameof(ShowFolderLabels), nameof(FolderTabsAsCombo), nameof(ShowNewLabel), nameof(ShowQuickThemes),
         })
             OnPropertyChanged(name);
     }

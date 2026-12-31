@@ -104,6 +104,8 @@ public sealed class CloudSettings
 public sealed class AppearanceSettings
 {
     public ThemePreference Theme { get; set; } = ThemePreference.System;
+    /// <summary>A colorful theme of <see cref="Layout.ThemeCatalog"/> chosen with the quick theme circles; null uses <see cref="Theme"/>.</summary>
+    public string? CatalogTheme { get; set; }
     public Density Density { get; set; } = Density.Compact;
     public Dictionary<string, string> LightColors { get; set; } = [];
     public Dictionary<string, string> DarkColors { get; set; } = [];

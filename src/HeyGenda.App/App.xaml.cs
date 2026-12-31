@@ -126,7 +126,10 @@ public partial class App : Application
         // --theme=light|dark overrides the theme for this session (demo runs and an explicit --home folder only).
         if (forceable && Arguments.FirstOrDefault(argument => argument.StartsWith("--theme=", StringComparison.Ordinal)) is { } theme
             && Enum.TryParse<ThemePreference>(theme["--theme=".Length..], ignoreCase: true, out var forced))
+        {
             Services.Config.Appearance.Theme = forced;
+            Services.Config.Appearance.CatalogTheme = null;
+        }
         ThemeService.ForceHighContrast = demo && Arguments.Contains("--high-contrast");
         // --high-contrast=aquatic|desert (snapshot runs): the colors of that Windows contrast theme, without changing the
         // machine's settings (UI quality gate, BL-011).

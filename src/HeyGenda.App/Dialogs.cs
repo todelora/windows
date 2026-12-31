@@ -357,8 +357,12 @@ public static class Dialogs
         footer.Children.Add(Cancel(window));
         footer.Children.Add(Primary("Save settings", () =>
         {
-            if (Enum.TryParse<ThemePreference>(theme.SelectedItem as string, out var selected))
+            // A colorful theme from the quick theme circles stays until another theme is picked here.
+            if (Enum.TryParse<ThemePreference>(theme.SelectedItem as string, out var selected) && selected != model.Config.Appearance.Theme)
+            {
                 model.Config.Appearance.Theme = selected;
+                model.Config.Appearance.CatalogTheme = null;
+            }
             model.Config.OAuth.MicrosoftClientId = microsoft.Text.Trim();
             model.Config.OAuth.MicrosoftTenant = string.IsNullOrWhiteSpace(tenant.Text) ? "common" : tenant.Text.Trim();
             model.Config.OAuth.GoogleClientId = google.Text.Trim();

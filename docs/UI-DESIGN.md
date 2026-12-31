@@ -74,7 +74,7 @@ The header and toolbar never wrap into another row. As the window narrows, in th
 | < 1200 | Workspace tab labels hidden (icon-only tabs with tooltips and accessible names) |
 | < 1040 | Reply all, Forward, Archive, Mark read move into the toolbar's More menu |
 | < 960 | Folder tab labels hidden |
-| < 860 | Search collapses to a search button that opens a search box |
+| < 860 | Search collapses to a search button that opens a search box; the quick theme circles are hidden |
 | < 760 | Folder tabs become a folder selector |
 | < 720 | Notes, Contacts, Chat move into a More menu in the header |
 | < 640 | Wordmark hidden; account and folder selectors narrow to 100–120 px |

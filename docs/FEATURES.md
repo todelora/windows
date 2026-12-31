@@ -170,6 +170,7 @@ Shown as **Soon**. There is no chat feature yet.
 ## Appearance and personalization
 
 - Light, Dark, or follow Windows. Dialog title bars follow the theme too.
+- **Quick themes:** three circles right of search switch at once to a dark, a light or a colorful theme (Violet or Teal), picked at random from the themes on this PC each time Todelora starts. The chosen theme is remembered.
 - Palette derived from the Todelora logo. Every color can be overridden per theme (Settings → Appearance → Edit light / dark colors) and reset.
 - **Background pictures:** seven built-in originals, or your own PNG, JPEG, or WebP. It is copied and processed locally, with opacity, blur, desaturation, brightness, overlay, position, and fit, and a live preview. Brightness adapts to the theme so text stays readable.
 - 62 custom Todelora icons.

@@ -17,7 +17,8 @@ public sealed record MergePreview(int LocalTasks, int LocalLists, int LocalGroup
 /// Call it from the UI thread (TaskBoard is single-threaded).
 /// </summary>
 public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, CloudApi api, IClock clock, Func<Task>? backup = null,
-    NotesBoard? notes = null, NoteAssets? assets = null, ITaskFiles? taskFiles = null, HeyGenda.Core.Tags.TagBoard? tags = null)
+    NotesBoard? notes = null, NoteAssets? assets = null, ITaskFiles? taskFiles = null, HeyGenda.Core.Tags.TagBoard? tags = null,
+    HeyGenda.Core.Spaces.SpaceBoard? spaces = null)
 {
     /// <summary>Attachment limits; the server's once known (GET /v1/task-files/limits).</summary>
     public long MaxTaskFileBytes { get; private set; } = 25L << 20;
@@ -55,6 +56,16 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
 
     private Adaptive.SyncHint? _runHint;
     private readonly Dictionary<string, IReadOnlyDictionary<string, DateTimeOffset>> _sentStamps = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The Todelora Spaces this engine syncs (set by the To-do view before the first run). Without it, Space records
+    /// in the feed are left alone like any kind this client does not know.
+    /// </summary>
+    public HeyGenda.Core.Spaces.SpaceBoard? Spaces
+    {
+        get => spaces;
+        set => spaces = value;
+    }
 
     public SyncStatus Status { get; private set; } = new(SyncState.LocalOnly);
     public event Action<SyncStatus>? StatusChanged;
@@ -98,6 +109,8 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
             }
 
             Set(SyncState.Bootstrapping);
+            if (spaces is not null)
+                await spaces.EnsureLoadedAsync().ConfigureAwait(true);
             if (backup is not null)
                 await backup().ConfigureAwait(true);
             await store.SetMetaAsync("tenant", tenantId, ct).ConfigureAwait(true);
@@ -188,6 +201,14 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
             foreach (var l in tags.AllLinks.Where(l => HeyGenda.Core.Tags.TagRules.IsSynced(l) && !versions.ContainsKey((CloudKinds.TagLink, l.Id)) && !remote.Contains((CloudKinds.TagLink, l.Id))))
                 await store.EnqueueAsync(CloudKinds.TagLink, l.Id, false, ct).ConfigureAwait(true);
         }
+
+        if (spaces is not null)
+        {
+            foreach (var c in spaces.Configs.Where(c => !versions.ContainsKey((CloudKinds.SpaceConfig, c.Id)) && !remote.Contains((CloudKinds.SpaceConfig, c.Id))))
+                await store.EnqueueAsync(CloudKinds.SpaceConfig, c.Id, false, ct).ConfigureAwait(true);
+            foreach (var i in spaces.AllItems.Where(i => !versions.ContainsKey((CloudKinds.SpaceItem, i.Id)) && !remote.Contains((CloudKinds.SpaceItem, i.Id))))
+                await store.EnqueueAsync(CloudKinds.SpaceItem, i.Id, false, ct).ConfigureAwait(true);
+        }
         await store.SetMetaAsync("cursor", cursor, ct).ConfigureAwait(true);
     }
 
@@ -228,12 +249,16 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
             {
                 Set(SyncState.Syncing);
                 FilesSyncOn = true;
+                if (spaces is not null)
+                    await spaces.EnsureLoadedAsync().ConfigureAwait(true);
                 if (taskFiles is not null)
                     await FilesSinceAsync(ct).ConfigureAwait(true);
                 _runHint = null;
                 await PushAsync(tenant, ct).ConfigureAwait(true);
                 await PullAsync(tenant, ct).ConfigureAwait(true);
                 await MergeDuplicateTagsAsync(ct).ConfigureAwait(true);
+                if (spaces is not null)
+                    await spaces.FinishMovesAsync().ConfigureAwait(true);
                 await DownloadAssetsAsync(tenant, ct).ConfigureAwait(true);
                 await RefreshTaskFileLimitsAsync(tenant, ct).ConfigureAwait(true);
                 // Conflict copies are created while pushing: send them in this same run, not at the next sync.
@@ -295,7 +320,7 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
     {
         _sentStamps.Clear();
         var outbox = (await store.OutboxAsync(ct).ConfigureAwait(true))
-            .OrderBy(i => Array.IndexOf(CloudKinds.Order, i.EntityType)).ThenBy(i => i.Seq).ToList();
+            .OrderBy(i => CloudKinds.PushRank(i.EntityType, i.Deleted)).ThenBy(i => i.Seq).ToList();
         var versions = await store.VersionsAsync(ct).ConfigureAwait(true);
         var batch = new List<(OutboxItem Item, JsonObject Mutation)>();
         var batchBytes = 0;
@@ -675,6 +700,8 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
         CloudKinds.Note => notes is not null && await notes.GetAsync(id, ct).ConfigureAwait(true) is { } n ? (JsonObject)JsonSerializer.SerializeToNode(n, Json)! : null,
         CloudKinds.Tag => tags?.Find(id) is { } tag ? (JsonObject)JsonSerializer.SerializeToNode(tag, Json)! : null,
         CloudKinds.TagLink => tags?.FindLink(id) is { } link ? (JsonObject)JsonSerializer.SerializeToNode(link, Json)! : null,
+        CloudKinds.SpaceConfig => spaces?.Find(id) is { } config ? (JsonObject)JsonSerializer.SerializeToNode(config, Json)! : null,
+        CloudKinds.SpaceItem => spaces?.FindItem(id) is { } spaceItem ? (JsonObject)JsonSerializer.SerializeToNode(spaceItem, Json)! : null,
         _ => null,
     };
 
@@ -810,6 +837,17 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
                 var record = result["record"] as JsonObject;
                 await store.CompleteAsync(item, record is null ? null : VersionOf(item.EntityType, record), ct).ConfigureAwait(true);
                 break;
+            // Todelora Spaces: the cloud's configuration is adopted (ALREADY_EXISTS: another device enabled the same
+            // Space first); an item edited on both sides keeps this PC's edit on top of the newer version. No copies.
+            case "conflict" when CloudKinds.IsSpaceKind(item.EntityType) && spaces is not null:
+                await SpaceConflictAsync(item, result, ct).ConfigureAwait(true);
+                await store.CompleteAsync(item, null, ct).ConfigureAwait(true);
+                break;
+            // A Space on another device uses the tag deleted here: the cloud kept it, and so does this PC.
+            case "rejected" when item.EntityType == CloudKinds.Tag && item.Deleted && result["code"]?.GetValue<string>() == "TAG_IN_USE":
+                await RestoreTagAsync(item, ct).ConfigureAwait(true);
+                await store.CompleteAsync(item, null, ct).ConfigureAwait(true);
+                break;
             case "conflict":
                 await KeepBothAsync(item, result["current"] as JsonObject, result["current_deleted"]?.GetValue<bool>() == true, ct).ConfigureAwait(true);
                 await store.CompleteAsync(item, null, ct).ConfigureAwait(true);
@@ -864,6 +902,8 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
         CloudKinds.Note => notes?.Find(id)?.DisplayTitle,
         CloudKinds.Tag => tags?.Find(id)?.Name is { } name ? "Tag “" + name + "”" : null,
         CloudKinds.TagLink => "Tag on an item",
+        CloudKinds.SpaceConfig => spaces?.Find(id) is { } config ? HeyGenda.Core.Spaces.SpaceRules.DisplayName(config) + " Space" : "Space",
+        CloudKinds.SpaceItem => spaces?.FindItem(id) is { } spaceItem ? HeyGenda.Core.Spaces.SpaceRules.ItemTypeName(spaceItem.ItemType) + " in a Space" : "Space item",
         _ => null,
     } ?? "Item";
 
@@ -985,13 +1025,15 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
         var noteVersions = new List<SyncVersion>();
         var tagChanges = new HeyGenda.Core.Tags.TagChangeSet();
         var tagVersions = new List<SyncVersion>();
+        var spaceChanges = new HeyGenda.Core.Spaces.SpaceChangeSet();
+        var spaceVersions = new List<SyncVersion>();
         foreach (var item in items)
         {
             var type = item["resource_type"]?.GetValue<string>();
             var id = item["resource_id"]?.GetValue<string>();
             if (type is null || id is null || !CloudKinds.Order.Contains(type) || (notes is null && CloudKinds.IsNoteKind(type))
-                || (tags is null && CloudKinds.IsTagKind(type)))
-                continue; // completions, settings and calendar events are not synced by this client
+                || (tags is null && CloudKinds.IsTagKind(type)) || (spaces is null && CloudKinds.IsSpaceKind(type)))
+                continue; // completions, settings, calendar events and kinds of later versions are not synced by this client
             if (!force && pending.Contains((type, id)))
                 continue;
             if (CloudKinds.IsNoteKind(type))
@@ -1003,6 +1045,12 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
             if (CloudKinds.IsTagKind(type))
             {
                 CollectTag(item, type, id, tagChanges, tagVersions);
+                continue;
+            }
+
+            if (CloudKinds.IsSpaceKind(type))
+            {
+                CollectSpace(item, type, id, spaceChanges, spaceVersions);
                 continue;
             }
 
@@ -1049,6 +1097,10 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
         if (tags is not null && (!tagChanges.IsEmpty || tagVersions.Count > 0))
             await tags.ApplyRemoteAsync(tagChanges, tagVersions).ConfigureAwait(true);
 
+        // Spaces after their tags, before the tasks and the cursor (applied again if the app stops in between).
+        if (spaces is not null && (!spaceChanges.IsEmpty || spaceVersions.Count > 0))
+            await spaces.ApplyRemoteAsync(spaceChanges, spaceVersions).ConfigureAwait(true);
+
         await board.ApplyRemoteAsync(changes, versions, cursor).ConfigureAwait(true);
         if (!changes.IsEmpty && changes.UpsertLists.Any(l => l.IsDefault))
             await AdoptCloudDefaultListAsync(ct).ConfigureAwait(true);
@@ -1092,6 +1144,71 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
             changes.UpsertTags.Add(obj.Deserialize<HeyGenda.Core.Tags.Tag>(Json)!);
         else
             changes.UpsertLinks.Add(obj.Deserialize<HeyGenda.Core.Tags.TagLink>(Json)!);
+    }
+
+    private void CollectSpace(JsonObject item, string type, string id, HeyGenda.Core.Spaces.SpaceChangeSet changes, List<SyncVersion> versions)
+    {
+        if (item["action"]?.GetValue<string>() == "delete")
+        {
+            if (type == CloudKinds.SpaceConfig && spaces!.Find(id) is not null)
+                changes.DeleteConfigs.Add(id); // its items go too; tags, links and tasks stay
+            else if (type == CloudKinds.SpaceItem && spaces!.FindItem(id) is not null)
+                changes.DeleteItems.Add(id);
+            return;
+        }
+
+        if (item["record"] is not JsonObject record || record[type] is not JsonObject obj)
+            return;
+        versions.Add(new SyncVersion(type, id, record["version"]!.GetValue<long>(), obj.ToJsonString()));
+        if (type == CloudKinds.SpaceConfig)
+            changes.UpsertConfigs.Add(obj.Deserialize<HeyGenda.Core.Spaces.SpaceConfig>(Json)!);
+        else
+            changes.UpsertItems.Add(obj.Deserialize<HeyGenda.Core.Spaces.SpaceItem>(Json)!);
+    }
+
+    private async Task SpaceConflictAsync(OutboxItem item, JsonObject result, CancellationToken ct)
+    {
+        var current = result["current"] as JsonObject;
+        if (result["current_deleted"]?.GetValue<bool>() == true || current?[item.EntityType] is not JsonObject obj)
+        {
+            // Deleted on another device: deleted here too (tags, links and tasks stay).
+            var gone = new HeyGenda.Core.Spaces.SpaceChangeSet();
+            (item.EntityType == CloudKinds.SpaceConfig ? gone.DeleteConfigs : gone.DeleteItems).Add(item.EntityId);
+            await spaces!.ApplyRemoteAsync(gone, []).ConfigureAwait(true);
+            return;
+        }
+
+        var version = current["version"]!.GetValue<long>();
+        if (item.EntityType == CloudKinds.SpaceConfig)
+        {
+            await spaces!.AdoptAsync(obj.Deserialize<HeyGenda.Core.Spaces.SpaceConfig>(Json)!, version, obj.ToJsonString()).ConfigureAwait(true);
+            return;
+        }
+
+        await spaces!.ApplyRemoteAsync(new HeyGenda.Core.Spaces.SpaceChangeSet(), [new SyncVersion(item.EntityType, item.EntityId, version, obj.ToJsonString())]).ConfigureAwait(true);
+        if (spaces.FindItem(item.EntityId) is not null)
+            await store.EnqueueAsync(item.EntityType, item.EntityId, false, ct).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// The cloud refused to delete a tag a Todelora Space uses (TAG_IN_USE): the tag comes back from its last cloud copy,
+    /// and the next pull downloads everything again so its links come back too (nothing is lost; unsent changes stay queued).
+    /// </summary>
+    private async Task RestoreTagAsync(OutboxItem item, CancellationToken ct)
+    {
+        if (tags is null)
+            return;
+        var version = (await store.VersionsAsync(ct).ConfigureAwait(true)).GetValueOrDefault((CloudKinds.Tag, item.EntityId));
+        if (version?.ServerJson is { } json && JsonSerializer.Deserialize<HeyGenda.Core.Tags.Tag>(json, Json) is { } tag)
+        {
+            var changes = new HeyGenda.Core.Tags.TagChangeSet();
+            changes.UpsertTags.Add(tag);
+            await tags.ApplyRemoteAsync(changes, [version]).ConfigureAwait(true);
+            await store.AddIssueAsync(CloudKinds.Tag, item.EntityId, "Tag “" + tag.Name + "”",
+                "It was not deleted: a Space uses it. Delete or change the Space first; renaming the tag is fine.", clock.UtcNow, ct).ConfigureAwait(true);
+        }
+
+        await store.SetMetaAsync("cursor", null, ct).ConfigureAwait(true);
     }
 
     /// <summary>A tag this PC created offline with a name the cloud already had is merged into the cloud's tag.</summary>

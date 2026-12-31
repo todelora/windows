@@ -15,13 +15,28 @@ public static class CloudKinds
     public const string Note = "note";
     public const string Tag = "tag";
     public const string TagLink = "tag_link";
+    /// <summary>Todelora Spaces (BL-091, ADR 0010): a configuration names its tag; items name the configuration and tasks.</summary>
+    public const string SpaceConfig = "space_config";
+    public const string SpaceItem = "space_item";
 
-    /// <summary>Push order: containers before their contents, so references exist on the server (tag links last).</summary>
-    public static readonly string[] Order = [Group, List, Task, NoteFolder, Note, Tag, TagLink];
+    /// <summary>
+    /// Push order: containers before their contents, so references exist on the server (a Space after its tag, items
+    /// after their Space and tasks). Every other resource type in the feed is ignored, and the cursor still moves on.
+    /// </summary>
+    public static readonly string[] Order = [Group, List, Task, NoteFolder, Note, Tag, TagLink, SpaceConfig, SpaceItem];
 
     public static bool IsNoteKind(string type) => type is Note or NoteFolder;
 
     public static bool IsTagKind(string type) => type is Tag or TagLink;
+
+    public static bool IsSpaceKind(string type) => type is SpaceConfig or SpaceItem;
+
+    /// <summary>
+    /// Where an outbox item goes in a push: <see cref="Order"/>, except that deleting a Space goes before deleting tags,
+    /// so a tag the deleted Space used is no longer in use when its deletion arrives (TAG_IN_USE otherwise).
+    /// </summary>
+    public static int PushRank(string type, bool deleted) =>
+        deleted && IsSpaceKind(type) ? Array.IndexOf(Order, Tag) * 2 - 1 : Array.IndexOf(Order, type) * 2;
 }
 
 /// <summary>One pending cloud change. The mutation id is renewed when the item changes after a send attempt.</summary>

@@ -278,8 +278,19 @@ public static class TagUi
                 {
                     var rules = rulesUsing(tag.Id);
                     var message = $"Delete the tag “{tag.Name}”? It is removed from {Plural(count, "item")}" + (rules > 0 ? $", and {Plural(rules, "mail rule")} that use it will be turned off until you fix them" : "") + ". The items themselves are not deleted.";
-                    if (Dialogs.Alert(owner(), message, "Delete tag", MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK)
-                        await board.DeleteAsync(tag.Id);
+                    if (board.InUse?.Invoke(tag.Id) is { } inUse)
+                        Dialogs.Alert(owner(), inUse, "Delete tag");
+                    else if (Dialogs.Alert(owner(), message, "Delete tag", MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK)
+                    {
+                        try
+                        {
+                            await board.DeleteAsync(tag.Id);
+                        }
+                        catch (TagException ex)
+                        {
+                            Dialogs.Alert(owner(), ex.Message, "Delete tag");
+                        }
+                    }
                 }));
                 row.Children.Add(buttons);
                 var label = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };

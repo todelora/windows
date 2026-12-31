@@ -22,9 +22,13 @@ public sealed partial class TodoViewModel : ObservableObject
     public const string SharedListsKey = "action:shared";
     public const string PlanKey = "action:plan";
     public const string MoreViewsKey = "toggle:more";
+    /// <summary>The Spaces catalogue (BL-091): turn Spaces on or off. A Space's dashboard is "space:" + its id.</summary>
+    public const string SpacesKey = "spaces";
+    public const string SpaceKeyPrefix = "space:";
 
     private readonly TaskBoard? _board;
     private readonly AppServices _services;
+    private readonly HeyGenda.Core.Spaces.SpaceBoard? _spaces;
     private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(7) };
     private TaskPreferences _prefs = new();
     private IReadOnlyList<string> _selectedIds = [];
@@ -55,12 +59,31 @@ public sealed partial class TodoViewModel : ObservableObject
                     Refresh();
             };
         }
+        // Todelora Spaces live in todo.db next to tags. Created here, before the cloud starts, and handed to Cloud Sync,
+        // so a sync never runs without them (Space records would otherwise be passed over).
+        if (services.TaskStore is { } spaceStore && services.Tags is { } spaceTags && _board is not null)
+        {
+            _spaces = new HeyGenda.Core.Spaces.SpaceBoard(spaceStore, spaceTags, _board, App.Clock);
+            if (services.CloudSync is { } syncEngine)
+                syncEngine.Spaces = _spaces;
+        }
+
+        if (_spaces is { } spaces)
+            spaces.Changed += () =>
+            {
+                if (_board is null)
+                    return;
+                if (CurrentSpaceId is { } id && spaces.Find(id) is not { IsActive: true })
+                    Select("smart:MyDay"); // the open Space was turned off or deleted (here or on another device)
+                else
+                    Refresh();
+            };
         // Upload states change while syncing without a task change: refresh the open details then.
         if (services.CloudSync is { } engine)
             engine.StatusChanged += s => { if (_detailId is not null && s.State is not HeyGenda.Core.Cloud.SyncState.Syncing) RebuildDetail(); };
 
         QuickAddCommand = new AsyncRelayCommand(QuickAddAsync);
-        ToggleCompleteCommand = new AsyncRelayCommand<TaskItemVm>(async item => { if (item is not null) { _services.Track(item.Completed ? HeyGenda.Core.Telemetry.UsageEvent.TaskReopened : HeyGenda.Core.Telemetry.UsageEvent.TaskCompleted); await Run(() => _board!.SetCompletedAsync([item.Id], !item.Completed), item.Completed ? "Task reopened" : "Task completed"); } });
+        ToggleCompleteCommand = new AsyncRelayCommand<TaskItemVm>(async item => { if (item is not null) { TrackTask(item.Id, item.Completed ? HeyGenda.Core.Telemetry.UsageEvent.TaskReopened : HeyGenda.Core.Telemetry.UsageEvent.TaskCompleted); await Run(() => _board!.SetCompletedAsync([item.Id], !item.Completed), item.Completed ? "Task reopened" : "Task completed"); } });
         ToggleImportantCommand = new AsyncRelayCommand<TaskItemVm>(async item => { if (item is not null) await Run(() => _board!.UpdateTaskAsync(item.Id, task => task.Important = !task.Important, "Change importance")); });
         UndoCommand = new AsyncRelayCommand(UndoAsync);
         ToggleStepCommand = new AsyncRelayCommand<SubtaskVm>(async step => { if (step is not null && _detailId is { } id) await Run(() => _board!.UpdateTaskAsync(id, task => SubtaskEdits.Toggle(task, step.Id, _board.Now), "Complete step")); });
@@ -74,7 +97,7 @@ public sealed partial class TodoViewModel : ObservableObject
         SetDueCommand = new AsyncRelayCommand<string>(SetDuePresetAsync);
         ToggleMyDayCommand = new AsyncRelayCommand(async () => { if (_detailId is { } id) await ToggleMyDayAsync([id]); });
         ToggleDetailImportantCommand = new AsyncRelayCommand(async () => { if (_detailId is { } id) await Run(() => _board!.UpdateTaskAsync(id, task => task.Important = !task.Important, "Change importance")); });
-        ToggleDetailCompleteCommand = new AsyncRelayCommand(async () => { if (_detailId is { } id && _board!.FindTask(id) is { } task) { _services.Track(task.Completed ? HeyGenda.Core.Telemetry.UsageEvent.TaskReopened : HeyGenda.Core.Telemetry.UsageEvent.TaskCompleted); await Run(() => _board.SetCompletedAsync([id], !task.Completed), task.Completed ? "Task reopened" : "Task completed"); } });
+        ToggleDetailCompleteCommand = new AsyncRelayCommand(async () => { if (_detailId is { } id && _board!.FindTask(id) is { } task) { TrackTask(id, task.Completed ? HeyGenda.Core.Telemetry.UsageEvent.TaskReopened : HeyGenda.Core.Telemetry.UsageEvent.TaskCompleted); await Run(() => _board.SetCompletedAsync([id], !task.Completed), task.Completed ? "Task reopened" : "Task completed"); } });
         CloseDetailCommand = new RelayCommand(() => { _prefs.DetailsOpen = false; SavePrefs(); RaiseDetail(); });
         CalendarPrevCommand = new RelayCommand(() => { _calendarAnchor = TaskCalendar.Shift(_calendarAnchor, _prefs.CalendarMode, -1); BuildCalendar(); });
         CalendarNextCommand = new RelayCommand(() => { _calendarAnchor = TaskCalendar.Shift(_calendarAnchor, _prefs.CalendarMode, 1); BuildCalendar(); });
@@ -92,6 +115,24 @@ public sealed partial class TodoViewModel : ObservableObject
 
     public MainViewModel Host { get; }
     public TaskBoard? Board => _board;
+    /// <summary>Todelora Spaces (BL-091; null without todo.db or tags).</summary>
+    public HeyGenda.Core.Spaces.SpaceBoard? Spaces => _spaces;
+
+    /// <summary>
+    /// A task of a sensitive Space (Health): its title is not shown in notification previews and it is not counted in
+    /// usage statistics (BL-091 privacy).
+    /// </summary>
+    public bool IsPrivateTask(string taskId) => _spaces?.IsSensitive(taskId) == true;
+
+    /// <summary>Counts a task event for usage statistics (when on), except for tasks of a sensitive Space.</summary>
+    public void TrackTask(string taskId, HeyGenda.Core.Telemetry.UsageEvent e)
+    {
+        if (!IsPrivateTask(taskId))
+            _services.Track(e);
+    }
+
+    /// <summary>Raised when the Spaces catalogue or the open Space's dashboard should be drawn again.</summary>
+    public event Action? SpaceAreaChanged;
     public string? StoreError { get; }
     public bool IsAvailable => _board is not null;
 
@@ -152,8 +193,22 @@ public sealed partial class TodoViewModel : ObservableObject
         : IsCalendarView ? "Calendar"
         : IsSummaryView ? "Chart"
         : IsAccountView ? "Contacts"
+        : IsSpacesView ? "Spaces"
+        : CurrentSpaceId is { } spaceId ? SpaceIcon(_spaces?.Find(spaceId)?.Template ?? "")
         : CurrentListId is { } id ? (_board?.FindList(id)?.IsDefault == true ? "Home" : "List")
         : CurrentSmart is { } view ? IconFor(view) : "Todo";
+
+    /// <summary>The icon of a predefined Space in the navigation and on its dashboard.</summary>
+    public static string SpaceIcon(string template) => template switch
+    {
+        "my_life" => "Sparkles",
+        "goals" => "Priority",
+        "home" => "Home",
+        "health" => "Reminder",
+        "family" => "Contacts",
+        "my_year" => "Calendar",
+        _ => "Spaces",
+    };
 
     public static string IconFor(SmartView view) => view switch
     {
@@ -181,7 +236,12 @@ public sealed partial class TodoViewModel : ObservableObject
     public bool IsCalendarView => CurrentKey == CalendarKey;
     public bool IsSummaryView => CurrentKey == SummaryKey;
     public bool IsAccountView => CurrentKey == AccountKey;
-    public bool IsTaskView => !IsCalendarView && !IsSummaryView && !IsAccountView;
+    public bool IsSpacesView => CurrentKey == SpacesKey;
+    public string? CurrentSpaceId => CurrentKey.StartsWith(SpaceKeyPrefix, StringComparison.Ordinal) ? CurrentKey[SpaceKeyPrefix.Length..] : null;
+    /// <summary>The Spaces catalogue or a Space's dashboard (drawn by SpacesPane instead of the task list).</summary>
+    public bool IsSpaceArea => IsSpacesView || CurrentSpaceId is not null;
+    public bool HasQuickAdd => !IsAccountView && !IsSpaceArea;
+    public bool IsTaskView => !IsCalendarView && !IsSummaryView && !IsAccountView && !IsSpaceArea;
     public bool IsSearching => !string.IsNullOrWhiteSpace(SearchText);
     public DateOnly Today => _board?.Today ?? DateOnly.FromDateTime(DateTime.Today);
 
@@ -276,6 +336,18 @@ public sealed partial class TodoViewModel : ObservableObject
             _prefs = new TaskPreferences();
         }
 
+        if (_spaces is not null)
+        {
+            try
+            {
+                await _spaces.EnsureLoadedAsync();
+            }
+            catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or System.Text.Json.JsonException)
+            {
+                System.Diagnostics.Debug.WriteLine("Spaces unavailable: " + ex.Message);
+            }
+        }
+
         SidebarNavigation.Normalize(_prefs);
         RebuildSidebar();
         _calendarAnchor = _calendarSelected = Today;
@@ -283,6 +355,8 @@ public sealed partial class TodoViewModel : ObservableObject
         if (key.StartsWith("list:", StringComparison.Ordinal) && _board.FindList(key[5..]) is null)
             key = "smart:MyDay";
         if (key.StartsWith("smart:", StringComparison.Ordinal) && Enum.TryParse<SmartView>(key[6..], out var saved) && _prefs.HiddenViews.Contains(saved))
+            key = "smart:MyDay";
+        if ((key == SpacesKey && Spaces is null) || (key.StartsWith(SpaceKeyPrefix, StringComparison.Ordinal) && Spaces?.Find(key[SpaceKeyPrefix.Length..]) is not { IsActive: true }))
             key = "smart:MyDay";
         Select(key, save: false);
     }
@@ -314,6 +388,8 @@ public sealed partial class TodoViewModel : ObservableObject
         OnPropertyChanged(nameof(IsCalendarView));
         OnPropertyChanged(nameof(IsSummaryView));
         OnPropertyChanged(nameof(IsAccountView));
+        OnPropertyChanged(nameof(IsSpaceArea));
+        OnPropertyChanged(nameof(HasQuickAdd));
         OnPropertyChanged(nameof(IsTaskView));
         OnPropertyChanged(nameof(StatusFilterApplies));
     }
@@ -332,6 +408,8 @@ public sealed partial class TodoViewModel : ObservableObject
             BuildCalendar();
         if (IsSummaryView)
             BuildSummary();
+        if (IsSpaceArea)
+            SpaceAreaChanged?.Invoke();
         UndoCommand.NotifyCanExecuteChanged();
     }
 
@@ -347,6 +425,20 @@ public sealed partial class TodoViewModel : ObservableObject
             views.Add(SmartItem(view, 0));
         views.Add(new SidebarItem { Key = CalendarKey, Kind = SidebarKind.Special, Title = "Calendar", Glyph = "", Icon = "Calendar" });
         views.Add(new SidebarItem { Key = SummaryKey, Kind = SidebarKind.Special, Title = "Summary", Glyph = "", Icon = "Chart" });
+        // Todelora Spaces (BL-091): the catalogue, then the pinned Spaces in their order (Windows' equivalent of the
+        // Android bottom navigation destination).
+        if (Spaces is { } spaces)
+        {
+            views.Add(new SidebarItem { Key = SpacesKey, Kind = SidebarKind.Special, Title = "Spaces", Icon = "Spaces" });
+            foreach (var space in spaces.Pinned)
+            {
+                views.Add(new SidebarItem
+                {
+                    Key = SpaceKeyPrefix + space.Id, Kind = SidebarKind.Special, Title = HeyGenda.Core.Spaces.SpaceRules.DisplayName(space),
+                    Icon = SpaceIcon(space.Template), Indent = 16,
+                });
+            }
+        }
 
         var lists = new List<SidebarItem> { new() { Key = "header:lists", Kind = SidebarKind.Header, Title = "My lists", HasAddActions = true } };
         var allLists = board.Lists;
@@ -449,6 +541,16 @@ public sealed partial class TodoViewModel : ObservableObject
         {
             ViewTitle = "Summary";
             ViewGlyph = "";
+        }
+        else if (IsSpacesView)
+        {
+            ViewTitle = "Spaces";
+            ViewSubtitle = "Dashboards over your tasks. Turn on only the ones you want; tasks stay in their lists, My Day and Planned.";
+        }
+        else if (CurrentSpaceId is { } spaceId && Spaces?.Find(spaceId) is { } space)
+        {
+            ViewTitle = HeyGenda.Core.Spaces.SpaceRules.DisplayName(space);
+            ViewSubtitle = HeyGenda.Core.Spaces.SpaceRules.Description(space.Template);
         }
         else if (IsAccountView)
         {

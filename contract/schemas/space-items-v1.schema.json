@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://heygenda.com/schemas/space-items-v1.schema.json",
+  "title": "Todelora Space item (v1)",
+  "description": "Typed non-task information of a Todelora Space (BL-091, ADR 0010), private to its owner. Items link canonical tasks by id and are never completable copies of tasks. goal: an ambition (optional target, period). milestone: a step, optionally of a goal (parentId), done when achievedUtc is set or computed from its linked tasks by the client. routine: marks exactly one recurring task for the Space; trackConsistency opts in to a consistency view from completion history (never a streak). metric: a user-defined quantity with unit and optional target. measurement: one user-entered value of a metric (parentId) on a date. reflection: a memory or monthly/year-end note (body). The Space's template decides which types are allowed (Health allows routines only, to minimize health data). spaceId cannot change. Deleting an item deletes its milestones or measurements. Values are the person's own entries: the product computes no medical, financial or wellbeing scores and gives no advice.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "spaceId", "itemType"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+    "spaceId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$", "description": "The space_config id; it must be live." },
+    "itemType": { "type": "string", "enum": ["goal", "milestone", "routine", "metric", "measurement", "reflection"] },
+    "title": { "type": "string", "maxLength": 200, "default": "", "description": "Required (non-blank) except for reflections and measurements." },
+    "body": { "type": "string", "maxLength": 10000, "description": "Reflections only." },
+    "parentId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$", "description": "milestone: its goal (optional); measurement: its metric (required). Same Space." },
+    "taskIds": { "type": "array", "maxItems": 50, "uniqueItems": true, "default": [], "items": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" }, "description": "Linked canonical tasks; newly added ids must be live tasks. Routines: exactly one. Metrics and measurements: none. Clients skip ids of tasks they do not have (deleted since)." },
+    "categoryKey": { "type": "string", "description": "A category key of the Space." },
+    "period": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["year"],
+      "properties": {
+        "year": { "type": "integer", "minimum": 1970, "maximum": 2200 },
+        "quarter": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "month": { "type": "integer", "minimum": 1, "maximum": 12 }
+      },
+      "description": "My Year plans and reflections: a year, optionally a quarter or a month (not both)."
+    },
+    "date": { "type": "string", "format": "date", "description": "Measurement date (required there) or a target/important date." },
+    "achievedUtc": { "type": "string", "format": "date-time", "description": "Goals and milestones." },
+    "unit": { "type": "string", "pattern": "^[A-Za-z%/._-]{1,16}$", "description": "Metrics only, for example km or EUR." },
+    "target": { "type": "number", "description": "Metrics and goals; finite, |x| <= 1e12." },
+    "value": { "type": "number", "description": "Measurements (required there); finite, |x| <= 1e12." },
+    "trackConsistency": { "type": "boolean", "default": false },
+    "carriedFromId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$", "description": "Carry-over: the earlier item (for example last year's plan) this one continues; the earlier item is kept unchanged as history. Created only after the owner approved the carry-over." },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "default": { "kind": "manual" },
+      "properties": {
+        "kind": { "type": "string", "enum": ["manual", "email", "import", "assistant"], "description": "Provenance; email, import and assistant items exist only after the person approved a preview." },
+        "ref": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-~]+$", "description": "Opaque source reference (for example an inbox message id); never content." }
+      }
+    },
+    "createdUtc": { "type": "string", "format": "date-time" },
+    "modifiedUtc": { "type": "string", "format": "date-time" }
+  }
+}

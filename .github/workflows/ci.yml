@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       visual_candidates:
-        description: "Write candidate visual baselines (artifact ui-gate-evidence) instead of comparing; commit them only after review"
+        description: "Write candidate visual baselines (zip on the ci-evidence prerelease) instead of comparing; commit them only after review"
         type: boolean
         default: false
       accessibility_evidence:
@@ -26,6 +26,8 @@ concurrency:
 jobs:
   build-and-test:
     runs-on: windows-latest
+    permissions:
+      contents: write # evidence of a failed run on the ci-evidence prerelease
     env:
       DOTNET_NOLOGO: "1"
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
@@ -34,11 +36,6 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "10.0.x"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.*.props', '**/packages.lock.json') }}
-          restore-keys: nuget-${{ runner.os }}-
       - run: dotnet restore HeyGenda.slnx
       - run: dotnet build HeyGenda.slnx -c Release --no-restore
       # Includes ContractSchemaTests, which keep contract/schemas and contract/fixtures in step with the model, and the
@@ -47,12 +44,15 @@ jobs:
       - run: dotnet test HeyGenda.slnx -c Release --no-build --logger trx --logger "console;verbosity=normal" --results-directory TestResults
         env:
           HEYGENDA_PROCESS_TESTS: "1"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+      # No Actions artifacts or cache (owner decision: no GitHub storage): test results of a failed run go to the
+      # ci-evidence prerelease.
+      - name: Evidence of the failure (ci-evidence prerelease)
+        if: failure()
+        continue-on-error: true
+        uses: ./.github/actions/ci-evidence
         with:
           name: test-results
-          path: TestResults/*.trx
-          if-no-files-found: ignore
+          path: TestResults/
 
   # UI quality gate (AL1-SPEC-0014 §10-§12; ui-gate.json lists the same checks for the local gate): design tokens,
   # then the app's own snapshots of 9 screens x 2 themes x 3 window sizes, 5 screens at 175 and 200 % and the screens
@@ -61,6 +61,8 @@ jobs:
   ui-gate:
     runs-on: windows-latest
     timeout-minutes: 45
+    permissions:
+      contents: write # evidence on the ci-evidence prerelease
     env:
       DOTNET_NOLOGO: "1"
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
@@ -89,14 +91,16 @@ jobs:
         if: success() || failure()
         shell: pwsh
         run: ./scripts/contrast-theme-check.ps1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+      # A failed gate, or the candidate baselines of a manual run, as a zip on the ci-evidence prerelease.
+      - name: UI gate evidence (ci-evidence prerelease)
+        if: failure() || (success() && inputs.visual_candidates)
+        continue-on-error: true
+        uses: ./.github/actions/ci-evidence
         with:
           name: ui-gate-evidence
           path: |
             artifacts/ui-gate/
             artifacts/contrast-theme/
-          retention-days: 30
 
   # Mail UI acceptance evidence (MAIL-UI-ACCEPTANCE T02, T21, T22), manual only: every mail state at every target size
   # and at 125, 150 and 200 % in both themes (scripts/snapshot-matrix.ps1, geometry and accessibility reports), then
@@ -105,6 +109,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.accessibility_evidence
     runs-on: windows-latest
     timeout-minutes: 90
+    permissions:
+      contents: write # the evidence on the ci-evidence prerelease
     env:
       DOTNET_NOLOGO: "1"
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
@@ -125,12 +131,14 @@ jobs:
         if: success() || failure()
         shell: pwsh
         run: ./scripts/contrast-theme-check.ps1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # This manual job exists for its evidence: a zip on the ci-evidence prerelease, passed or failed.
+      - name: Accessibility evidence (ci-evidence prerelease)
         if: always()
+        continue-on-error: true
+        uses: ./.github/actions/ci-evidence
         with:
           name: accessibility-evidence
           path: artifacts/
-          retention-days: 30
 
   environments:
     # Both builds (completion spec v1.1 §8.2): each must contain only its own environment's endpoints.
@@ -168,6 +176,8 @@ jobs:
     # installs for the runner's user and deletes that user's Todelora Dev data folder.
     runs-on: windows-latest
     timeout-minutes: 30
+    permissions:
+      contents: write # evidence of a failed run on the ci-evidence prerelease
     env:
       DOTNET_NOLOGO: "1"
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
@@ -192,12 +202,13 @@ jobs:
         shell: powershell
         timeout-minutes: 15
         run: ./installer/test-setup-wizard.ps1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+      - name: Evidence of the failure (ci-evidence prerelease)
+        if: failure()
+        continue-on-error: true
+        uses: ./.github/actions/ci-evidence
         with:
           name: setup-wizard-evidence
           path: ${{ runner.temp }}/setup-wizard/
-          if-no-files-found: ignore
 
   docs-links:
     runs-on: ubuntu-latest

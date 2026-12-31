@@ -63,11 +63,14 @@ public sealed class CloudApi
 
     public ICloudTokens Tokens => _tokens;
 
-    private static HttpRequestMessage Request(HttpMethod method, string path, HttpContent? content, string? tenant, string? token)
+    private static HttpRequestMessage Request(HttpMethod method, string path, HttpContent? content, string? tenant, string? token,
+        string? accept = null, string? ifMatch = null)
     {
         var request = new HttpRequestMessage(method, path) { Content = content };
         request.Headers.TryAddWithoutValidation("X-Request-ID", Guid.NewGuid().ToString("N")[..24]);
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(accept ?? "application/json"));
+        if (ifMatch is not null)
+            request.Headers.TryAddWithoutValidation("If-Match", ifMatch);
         if (token is not null)
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         if (tenant is not null)
@@ -137,21 +140,23 @@ public sealed class CloudApi
     }
 
     /// <summary>Authenticated call; refreshes once on 401. Content is created per attempt (it cannot be resent).</summary>
-    public async Task<HttpResponseMessage> SendAuthorizedAsync(HttpMethod method, string path, Func<HttpContent?> content, string? tenant, CancellationToken cancellationToken)
+    public async Task<HttpResponseMessage> SendAuthorizedAsync(HttpMethod method, string path, Func<HttpContent?> content, string? tenant, CancellationToken cancellationToken,
+        string? accept = null, string? ifMatch = null)
     {
         var token = _tokens.Access ?? await RefreshAsync(cancellationToken).ConfigureAwait(false)
             ?? throw new CloudApiException(401, "UNAUTHENTICATED", "Sign in again.");
-        var response = await SendAsync(() => Request(method, path, content(), tenant, token), cancellationToken).ConfigureAwait(false);
+        var response = await SendAsync(() => Request(method, path, content(), tenant, token, accept, ifMatch), cancellationToken).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.Unauthorized)
             return response;
         response.Dispose();
         var fresh = await RefreshAsync(cancellationToken).ConfigureAwait(false) ?? throw new CloudApiException(401, "UNAUTHENTICATED", "Sign in again.");
-        return await SendAsync(() => Request(method, path, content(), tenant, fresh), cancellationToken).ConfigureAwait(false);
+        return await SendAsync(() => Request(method, path, content(), tenant, fresh, accept, ifMatch), cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<JsonObject> CallAsync(HttpMethod method, string path, JsonNode? body = null, string? tenant = null, CancellationToken cancellationToken = default)
+    public async Task<JsonObject> CallAsync(HttpMethod method, string path, JsonNode? body = null, string? tenant = null, CancellationToken cancellationToken = default,
+        string? ifMatch = null)
     {
-        using var response = await SendAuthorizedAsync(method, path, () => Json(body), tenant, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAuthorizedAsync(method, path, () => Json(body), tenant, cancellationToken, ifMatch: ifMatch).ConfigureAwait(false);
         var json = await ReadAsync(response, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
             throw Failure(response, json);

@@ -111,7 +111,7 @@ Repository settings: environment `prod` with the variables `AZURE_CLIENT_ID`, `A
 
 ## Related repositories
 
-The optional cloud (Go API, OpenAPI contract, the shared notes editor, decisions, runbooks) is in [todelora/backend](https://github.com/todelora/backend); the Windows app uses it only after the user signs in. Other clients: [todelora/android](https://github.com/todelora/android), [heygenda-ios](https://github.com/todelora/heygenda-ios), [heygenda-macos](https://github.com/todelora/heygenda-macos) (not started). Website: [todelora/www](https://github.com/todelora/www).
+The optional cloud (Go API, OpenAPI contract, the shared notes editor, decisions, runbooks) is in [todelora/backend](https://github.com/todelora/backend); the Windows app uses it only after the user signs in. Other clients: [todelora/android](https://github.com/todelora/android), [todelora/ios](https://github.com/todelora/ios), [todelora/macos](https://github.com/todelora/macos) (not started). Website: [todelora/www](https://github.com/todelora/www).
 
 ## Logo
 

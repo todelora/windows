@@ -341,7 +341,7 @@ public sealed class OrganizerGateway : IOrganizerGateway
         var first = ReadList(lists, "value").FirstOrDefault();
         if (first.ValueKind != JsonValueKind.Undefined)
             return Str(first, "id");
-        using var created = await SendAsync(HttpMethod.Post, "https://graph.microsoft.com/v1.0/me/todo/lists", Token(account, secrets, OrganizerFeature.Tasks), "{\"displayName\":\"heygenda\"}", true, cancellationToken).ConfigureAwait(false);
+        using var created = await SendAsync(HttpMethod.Post, "https://graph.microsoft.com/v1.0/me/todo/lists", Token(account, secrets, OrganizerFeature.Tasks), "{\"displayName\":\"Todelora\"}", true, cancellationToken).ConfigureAwait(false);
         return Str(created.RootElement, "id");
     }
 

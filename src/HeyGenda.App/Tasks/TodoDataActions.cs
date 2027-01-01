@@ -17,7 +17,7 @@ public static class TodoDataActions
 
     public static void ExportJson(Window owner, TodoViewModel model)
     {
-        var path = Save(owner, "JSON|*.json", "heygenda-tasks.json");
+        var path = Save(owner, "JSON|*.json", "todelora-tasks.json");
         if (path is null)
             return;
         Write(model, path, () => TodoTransfer.ExportJson(model.Board!.Snapshot(), model.Board.Now), "Exported tasks and lists as JSON");
@@ -41,7 +41,7 @@ public static class TodoDataActions
 
     public static void ExportCsv(Window owner, TodoViewModel model)
     {
-        var path = Save(owner, "CSV|*.csv", "heygenda-tasks.csv");
+        var path = Save(owner, "CSV|*.csv", "todelora-tasks.csv");
         if (path is null)
             return;
         Write(model, path, () => TodoTransfer.ExportCsv(model.Board!.Snapshot(), CultureInfo.CurrentCulture), "Exported tasks as CSV", bom: true);
@@ -49,7 +49,7 @@ public static class TodoDataActions
 
     public static void ExportIcs(Window owner, TodoViewModel model)
     {
-        var path = Save(owner, "iCalendar|*.ics", "heygenda-tasks.ics");
+        var path = Save(owner, "iCalendar|*.ics", "todelora-tasks.ics");
         if (path is null)
             return;
         Write(model, path, () => TodoTransfer.ExportIcs(model.Board!.Snapshot(), model.Board.Now), "Exported tasks as iCalendar");
@@ -106,7 +106,7 @@ public static class TodoDataActions
         var dialog = new SaveFileDialog
         {
             Filter = "Todelora to-do backup|*.atodo|All files|*.*",
-            FileName = $"heygenda-tasks-{DateTime.Now:yyyyMMdd-HHmm}.atodo",
+            FileName = $"todelora-tasks-{DateTime.Now:yyyyMMdd-HHmm}.atodo",
             InitialDirectory = BackupFolder,
         };
         if (dialog.ShowDialog(owner) != true)

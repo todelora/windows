@@ -16,6 +16,12 @@ public sealed class TagBoard(ITagStore store, IClock clock)
 
     public event Action? Changed;
 
+    /// <summary>
+    /// Why a tag cannot be deleted (a live Todelora Space maps it; the cloud would answer TAG_IN_USE), or null. Set by
+    /// the Space board; renaming such a tag is fine.
+    /// </summary>
+    public Func<string, string?>? InUse { get; set; }
+
     /// <summary>Tags by name (culture order).</summary>
     public IReadOnlyList<Tag> Tags => _tags.Values.OrderBy(t => t.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(t => t.Id, StringComparer.Ordinal).ToList();
 
@@ -121,6 +127,8 @@ public sealed class TagBoard(ITagStore store, IClock clock)
     {
         if (!_tags.ContainsKey(id))
             return;
+        if (InUse?.Invoke(id) is { } reason)
+            throw new TagException(reason);
         var changes = new TagChangeSet();
         changes.DeleteTags.Add(id);
         foreach (var l in _links.Values.Where(l => l.TagId == id))

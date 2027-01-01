@@ -512,6 +512,30 @@ public partial class MainWindow : Window
             _model.Search.Choose(SearchScopes.ParseReach(reach["--search-scope=".Length..]));
         if (App.Arguments.FirstOrDefault(argument => argument.StartsWith("--search=", StringComparison.Ordinal)) is { } search)
             SearchBox.Text = search["--search=".Length..];
+        // --spaces=<template>,...: those Todelora Spaces turned on (poster dismissed unless --space-poster), each with four
+        // open tasks of the imported data, for snapshots of the catalogue and dashboards (select them with --select=space:sp_<template>).
+        if (App.Arguments.FirstOrDefault(argument => argument.StartsWith("--spaces=", StringComparison.Ordinal)) is { } spacesArg
+            && _model.Todo.Spaces is { } spaceBoard && _model.Todo.Board is { } spaceTasks)
+        {
+            var openTasks = spaceTasks.Tasks.Where(t => !t.Completed).OrderBy(t => t.Title, StringComparer.Ordinal).ToList();
+            var next = 0;
+            foreach (var template in spacesArg["--spaces=".Length..].Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                try
+                {
+                    var space = await spaceBoard.EnableAsync(template);
+                    if (!App.Arguments.Contains("--space-poster"))
+                        await spaceBoard.CompleteOnboardingAsync(space.Id);
+                    await spaceBoard.AddTasksAsync(space.Id, openTasks.Skip(next).Take(4).Select(t => t.Id).ToList());
+                    next += 4;
+                }
+                catch (HeyGenda.Core.Spaces.SpaceException ex)
+                {
+                    Trace("--spaces: " + ex.Message);
+                }
+            }
+        }
+
         // --select=<view key> (myday, list:<id>) or list-name:<name> for a list found by its name (snapshots of imported data).
         if (App.Arguments.FirstOrDefault(argument => argument.StartsWith("--select=", StringComparison.Ordinal)) is { } select)
         {

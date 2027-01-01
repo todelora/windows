@@ -3,6 +3,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:local="clr-namespace:HeyGenda.App.Tasks"
              xmlns:ui="clr-namespace:HeyGenda.App.Controls"
+             xmlns:spaces="clr-namespace:HeyGenda.App.Spaces"
              SizeChanged="View_SizeChanged">
   <UserControl.Resources>
     <!-- Round completion toggle: an empty ring that fills with a check mark. -->
@@ -324,7 +325,7 @@
             </Border>
 
             <!-- Quick add -->
-            <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0" Visibility="{Binding IsAccountView, Converter={StaticResource BoolVis}, ConverterParameter=invert}">
+            <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0" Visibility="{Binding HasQuickAdd, Converter={StaticResource BoolVis}}">
               <Border Style="{StaticResource QuickAddField}"
                       Visibility="{Binding IsSummaryView, Converter={StaticResource BoolVis}, ConverterParameter=invert}">
                 <DockPanel>
@@ -639,6 +640,9 @@
                   </ItemsControl>
                 </StackPanel>
               </ScrollViewer>
+
+              <!-- Todelora Spaces (BL-091): the catalogue and each Space's dashboard -->
+              <spaces:SpacesPane Visibility="{Binding IsSpaceArea, Converter={StaticResource BoolVis}}"/>
 
               <!-- Account tasks (existing provider view) -->
               <ScrollViewer Visibility="{Binding IsAccountView, Converter={StaticResource BoolVis}}" VerticalScrollBarVisibility="Auto" Margin="0,8,0,0">

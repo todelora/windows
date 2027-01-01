@@ -10,4 +10,9 @@
     <PackageReference Include="HtmlSanitizer" Version="11.0.75" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The six free Todelora Spaces, bundled so Spaces work offline (the cloud's fixture, mirrored unchanged in contract/). -->
+    <EmbeddedResource Include="..\..\contract\fixtures\space-templates-v1.json" LogicalName="HeyGenda.Core.Spaces.space-templates-v1.json" Link="Spaces\space-templates-v1.json" />
+  </ItemGroup>
+
 </Project>

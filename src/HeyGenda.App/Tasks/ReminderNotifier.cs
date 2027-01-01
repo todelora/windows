@@ -66,9 +66,11 @@ public sealed class ReminderNotifier : IDisposable
             _icon ??= CreateIcon();
             var first = due[0];
             _lastTaskId = first.Task.Id;
+            // A task of a sensitive Space (Health) never shows its title in a notification preview (BL-091).
+            var title = _model.IsPrivateTask(first.Task.Id) ? "A private reminder" : first.Task.Title;
             var text = due.Count == 1
-                ? first.Task.Title + (first.Task.DueDate is { } date ? " · due " + TodoFormat.Date(date, _model.Today) : "")
-                : $"{first.Task.Title} and {due.Count - 1} more";
+                ? title + (first.Task.DueDate is { } date && !_model.IsPrivateTask(first.Task.Id) ? " · due " + TodoFormat.Date(date, _model.Today) : "")
+                : $"{title} and {due.Count - 1} more";
             _icon.ShowBalloonTip(10_000, "Todelora reminder", text, System.Windows.Forms.ToolTipIcon.None);
         }
         catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)

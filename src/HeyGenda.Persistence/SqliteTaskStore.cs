@@ -13,7 +13,7 @@ namespace HeyGenda.Persistence;
 public sealed partial class SqliteTaskStore : ITaskStore, ICloudSyncStore, IAsyncDisposable
 {
     /// <summary>Schema version written by this build. Opening a newer file is refused without changing it.</summary>
-    public const int SchemaVersion = 6;
+    public const int SchemaVersion = 7;
 
     private static readonly JsonSerializerOptions Json = TodoTransfer.CreateOptions();
     private readonly string _path;
@@ -601,6 +601,20 @@ public sealed partial class SqliteTaskStore : ITaskStore, ICloudSyncStore, IAsyn
               subject TEXT NOT NULL,
               received_utc TEXT NOT NULL
             );
+            """),
+        // Todelora Spaces (BL-091, backend ADR 0010): enabled Spaces and their typed items. Additive: older versions of
+        // the app ignore these tables, and tasks stay where they are (membership is a tag link).
+        (7, """
+            CREATE TABLE IF NOT EXISTS space_configs (
+              id TEXT PRIMARY KEY,
+              json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS space_items (
+              id TEXT PRIMARY KEY,
+              space_id TEXT NOT NULL,
+              json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_space_items_space ON space_items(space_id);
             """),
     ];
 

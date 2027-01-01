@@ -119,8 +119,8 @@ public sealed partial class TodoViewModel : ObservableObject
     public HeyGenda.Core.Spaces.SpaceBoard? Spaces => _spaces;
 
     /// <summary>
-    /// A task of a sensitive Space (Health): its title is not shown in notification previews and it is not counted in
-    /// usage statistics (BL-091 privacy).
+    /// A task of a sensitive Space (Health, or a Private Space of BL-094): its title is not shown in notification previews
+    /// and it is not counted in usage statistics (BL-091 privacy).
     /// </summary>
     public bool IsPrivateTask(string taskId) => _spaces?.IsSensitive(taskId) == true;
 

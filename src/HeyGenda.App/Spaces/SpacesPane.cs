@@ -71,9 +71,10 @@ public sealed class SpacesPane : UserControl
         foreach (var template in SpaceRules.Templates)
             cards.Children.Add(Card(spaces, template));
         page.Children.Add(cards);
+        PrivateSpaces(page, spaces);
 
         // A Space from a newer version of Todelora (or one no longer offered) stays readable and deletable.
-        var unknown = spaces.Configs.Where(c => !SpaceRules.IsKnown(c)).ToList();
+        var unknown = spaces.Configs.Where(c => !SpaceRules.IsKnown(c) && !SpaceRules.IsPrivate(c)).ToList();
         if (unknown.Count > 0)
         {
             page.Children.Add(Section("From a newer version"));
@@ -87,6 +88,50 @@ public sealed class SpacesPane : UserControl
                 row.Children.Add(new TextBlock { Text = SpaceRules.DisplayName(config) + " — open it in the app version that made it.", VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
                 page.Children.Add(row);
             }
+        }
+    }
+
+    /// <summary>
+    /// The person's Private Spaces (BL-094): set up for their account by Todelora, never created here, so there is no
+    /// "Turn on" for them. Each can be opened (or restored when archived), archived and deleted.
+    /// </summary>
+    private void PrivateSpaces(StackPanel page, SpaceBoard spaces)
+    {
+        var list = spaces.PrivateSpaces;
+        if (list.Count == 0)
+            return;
+        page.Children.Add(Section("Private Spaces"));
+        page.Children.Add(Muted("Only you can see these. They were set up for your account; you can rename, archive, export or delete them.", 0, 8));
+        foreach (var config in list)
+        {
+            var name = SpaceRules.DisplayName(config);
+            var row = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            var actions = new StackPanel { Orientation = Orientation.Horizontal };
+            if (config.IsActive)
+            {
+                actions.Children.Add(Named(Dialogs.Primary("Open", () => _model!.Select(TodoViewModel.SpaceKeyPrefix + config.Id)), $"Open {name}"));
+                if (SpaceRules.IsKnown(config))
+                    actions.Children.Add(Spaced(Named(Dialogs.Button("Archive", () => Run(() => spaces.DisableAsync(config.Id))), $"Archive {name}")));
+            }
+            else if (SpaceRules.IsKnown(config))
+            {
+                actions.Children.Add(Named(Dialogs.Primary("Restore", () => Run(async () =>
+                {
+                    var restored = await spaces.RestoreAsync(config.Id);
+                    _model!.Select(TodoViewModel.SpaceKeyPrefix + restored.Id);
+                })), $"Restore {name}"));
+            }
+
+            actions.Children.Add(Spaced(Named(Dialogs.Button("Delete…", () => ConfirmDelete(spaces, config)), $"Delete the {name} Space")));
+            DockPanel.SetDock(actions, Dock.Right);
+            row.Children.Add(actions);
+            var icon = new HeyGendaIcon { Kind = TodoViewModel.SpaceIcon(config.Template), IconSize = 18, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+            icon.SetResourceReference(ForegroundProperty, AccentKey(config.Template));
+            row.Children.Add(icon);
+            var state = config.IsActive ? "" : " · archived";
+            row.Children.Add(new TextBlock { Text = name + state, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
+            AutomationProperties.SetName(row, $"{name}, private{(config.IsActive ? "" : ", archived")}");
+            page.Children.Add(row);
         }
     }
 
@@ -142,6 +187,16 @@ public sealed class SpacesPane : UserControl
     private void ConfirmDelete(SpaceBoard spaces, SpaceConfig config)
     {
         var name = SpaceRules.DisplayName(config);
+        if (SpaceRules.IsPrivate(config))
+        {
+            // Final: a deleted Private Space is never issued again (backend ADR 0011).
+            if (TodoDialogs.Confirm(Window.GetWindow(this)!, $"Delete {name}",
+                    $"Delete the private {name} Space for good? It cannot be restored or set up again; its goals and reflections are deleted. Your tasks and tags stay in their lists, My Day and Planned. Export it first to keep a copy, or archive it instead.",
+                    "Delete Space"))
+                _ = Run(() => spaces.DeleteAsync(config.Id));
+            return;
+        }
+
         if (!TodoDialogs.Confirm(Window.GetWindow(this)!, $"Delete {name}",
                 $"Delete the {name} Space? Its goals, milestones, routines and reflections are deleted. Your tasks and tags stay in their lists, My Day and Planned. To keep everything, turn it off instead.",
                 "Delete Space"))
@@ -154,7 +209,12 @@ public sealed class SpacesPane : UserControl
     private void Space(StackPanel page, SpaceBoard spaces, SpaceConfig config)
     {
         if (SpaceBoard.TemplateOf(config) is not { } template)
+        {
+            if (SpaceRules.IsPrivate(config))
+                ReadOnlySpace(page, spaces, config);
             return;
+        }
+
         if (config.OnboardingCompletedUtc is null)
         {
             page.Children.Add(Poster(spaces, config, template));
@@ -194,7 +254,7 @@ public sealed class SpacesPane : UserControl
                 TaskSection(page, spaces, config, "All open tasks", dash.Tasks.Where(t => !t.Completed && !dash.Upcoming.Contains(t)), false);
                 break;
             case "health":
-                page.Children.Add(Muted("Private: tasks here are not shown in notification previews, not counted in usage statistics and not used for suggestions.", 0, 8));
+                page.Children.Add(Muted(PrivateNote, 0, 8));
                 TaskSection(page, spaces, config, "Appointments and checks coming up", dash.Upcoming, false);
                 Routines(page, spaces, config, dash);
                 TaskSection(page, spaces, config, "Other open tasks", dash.Tasks.Where(t => !t.Completed && !dash.Upcoming.Contains(t)), false);
@@ -215,9 +275,35 @@ public sealed class SpacesPane : UserControl
                 page.Children.Add(Dialogs.ButtonRow(Named(Dialogs.Button($"Carry unfinished plans into {dash.Year + 1}…", () => CarryOver(spaces, config, dash.Year)),
                     $"Review unfinished plans of {dash.Year} to carry into {dash.Year + 1}")));
                 break;
+            case "todelora":
+                page.Children.Add(Muted("Only you can see this Space. " + PrivateNote, 0, 8));
+                TaskSection(page, spaces, config, "Coming up in the next 14 days", dash.Upcoming, false);
+                CategoryChart(page, dash, "By workstream");
+                Goals(page, spaces, config, dash, "Goals and milestones");
+                TaskSection(page, spaces, config, "All open tasks", dash.Tasks.Where(t => !t.Completed && !dash.Upcoming.Contains(t)), false);
+                Reflections(page, spaces, config, dash);
+                break;
         }
 
         page.Children.Add(Settings(spaces, config));
+    }
+
+    private const string PrivateNote = "Private: tasks here are not shown in notification previews, not counted in usage statistics and not used for suggestions.";
+
+    /// <summary>
+    /// A Private Space of a template this version does not know (BL-094): shown by its name with its tasks, read-only
+    /// (no Space changes), and it can still be deleted. Its tasks are ordinary tasks and open as usual.
+    /// </summary>
+    private void ReadOnlySpace(StackPanel page, SpaceBoard spaces, SpaceConfig config)
+    {
+        page.Children.Add(Muted("Only you can see this Space. It comes from a newer version of Todelora, so it is read-only here; update the app to change it. " + PrivateNote, 0, 8));
+        var tasks = spaces.TasksOf(config.Id);
+        TaskSection(page, spaces, config, "Open tasks", tasks.Where(t => !t.Completed), false, readOnly: true);
+        TaskSection(page, spaces, config, "Done", tasks.Where(t => t.Completed).OrderByDescending(t => t.CompletedUtc).Take(10), false, readOnly: true);
+        if (tasks.Count == 0)
+            page.Children.Add(Muted("No tasks on this PC yet.", 0, 8));
+        var name = SpaceRules.DisplayName(config);
+        page.Children.Add(Dialogs.ButtonRow(Named(Dialogs.Danger("Delete…", () => ConfirmDelete(spaces, config)), $"Delete the {name} Space")));
     }
 
     /// <summary>The first-open poster: one or two short lines, shown once per person (onboardingCompletedUtc).</summary>
@@ -351,7 +437,7 @@ public sealed class SpacesPane : UserControl
 
     // ------------------------------------------------------------------ sections
 
-    private void TaskSection(StackPanel page, SpaceBoard spaces, SpaceConfig config, string title, IEnumerable<TodoTask> tasks, bool pressureFree)
+    private void TaskSection(StackPanel page, SpaceBoard spaces, SpaceConfig config, string title, IEnumerable<TodoTask> tasks, bool pressureFree, bool readOnly = false)
     {
         var list = tasks.DistinctBy(t => t.Id).ToList();
         if (list.Count == 0)
@@ -360,11 +446,11 @@ public sealed class SpacesPane : UserControl
         var rows = new StackPanel();
         AutomationProperties.SetName(rows, title);
         foreach (var task in list.Take(50))
-            rows.Children.Add(TaskRow(spaces, config, task, pressureFree));
+            rows.Children.Add(TaskRow(spaces, config, task, pressureFree, readOnly));
         page.Children.Add(rows);
     }
 
-    private UIElement TaskRow(SpaceBoard spaces, SpaceConfig config, TodoTask task, bool pressureFree)
+    private UIElement TaskRow(SpaceBoard spaces, SpaceConfig config, TodoTask task, bool pressureFree, bool readOnly)
     {
         var today = _model!.Today;
         var grid = new Grid { Margin = new Thickness(0, 0, 0, 2), MinHeight = 32 };
@@ -405,6 +491,8 @@ public sealed class SpacesPane : UserControl
             grid.Children.Add(when);
         }
 
+        if (readOnly)
+            return grid;
         var remove = new Button { Style = (Style)FindResource("IconButton"), Content = new HeyGendaIcon { Kind = "Close", IconSize = 14 }, ToolTip = "Remove from this Space (the task stays)" };
         AutomationProperties.SetName(remove, $"Remove {task.Title} from {SpaceRules.DisplayName(config)}");
         remove.Click += (_, _) => _ = Run(() => spaces.RemoveTasksAsync(config.Id, [task.Id]));
@@ -596,13 +684,31 @@ public sealed class SpacesPane : UserControl
         pinned.Click += (_, _) => _ = Run(() => spaces.SetPinnedAsync(config.Id, pinned.IsChecked == true));
         panel.Children.Add(pinned);
         var name = SpaceRules.DisplayName(config);
-        panel.Children.Add(Dialogs.ButtonRow(
-            Named(Dialogs.Button("Rename…", () =>
-            {
-                if (TodoDialogs.Prompt(Window.GetWindow(this)!, "Rename Space", "Name", name) is { } text)
-                    _ = Run(() => spaces.RenameAsync(config.Id, text == SpaceRules.TemplateName(config.Template) ? null : text));
-            }), $"Rename {name}"),
-            Named(Dialogs.Button("Turn off", () => Run(() => spaces.DisableAsync(config.Id))), $"Turn off {name}")));
+        var rename = Named(Dialogs.Button("Rename…", () =>
+        {
+            if (TodoDialogs.Prompt(Window.GetWindow(this)!, "Rename Space", "Name", name) is { } text)
+                _ = Run(() => spaces.RenameAsync(config.Id, text == SpaceRules.TemplateName(config.Template) && !SpaceRules.IsPrivate(config) ? null : text));
+        }), $"Rename {name}");
+        var pinnedSpaces = spaces.Pinned;
+        var index = pinnedSpaces.ToList().FindIndex(c => c.Id == config.Id);
+        var order = new List<Button>();
+        if (index > 0)
+            order.Add(Named(Dialogs.Button("Move up", () => Run(() => spaces.MoveAsync(config.Id, -1))), $"Move {name} up in the navigation"));
+        if (index >= 0 && index < pinnedSpaces.Count - 1)
+            order.Add(Named(Dialogs.Button("Move down", () => Run(() => spaces.MoveAsync(config.Id, 1))), $"Move {name} down in the navigation"));
+        if (SpaceRules.IsPrivate(config))
+        {
+            // A Private Space is the owner's to rename, archive, export and delete; it is never turned on again from the catalogue.
+            panel.Children.Add(Dialogs.ButtonRow([rename, .. order,
+                Named(Dialogs.Button("Archive", () => Run(() => spaces.DisableAsync(config.Id))), $"Archive {name}"),
+                Named(Dialogs.Button("Export…", () => TodoDataActions.ExportSpace(Window.GetWindow(this)!, _model!, config)), $"Export the tasks of {name}"),
+                Named(Dialogs.Danger("Delete…", () => ConfirmDelete(spaces, config)), $"Delete the {name} Space")]));
+            panel.Children.Add(Muted("Archiving hides it and keeps everything; restore it from Spaces. Deleting is final. Its tasks always stay in their lists.", 4, 0));
+            return panel;
+        }
+
+        panel.Children.Add(Dialogs.ButtonRow([rename, .. order,
+            Named(Dialogs.Button("Turn off", () => Run(() => spaces.DisableAsync(config.Id))), $"Turn off {name}")]));
         panel.Children.Add(Muted("Turning a Space off hides it and keeps everything. Its tasks always stay in their lists.", 4, 0));
         return panel;
     }

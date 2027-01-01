@@ -14,7 +14,7 @@ public sealed class SpaceConfig
 {
     public string Id { get; set; } = "";
     public string Template { get; set; } = "";
-    /// <summary>Set by the cloud from the template (free; premium and private are reserved).</summary>
+    /// <summary>Set by the cloud from the template: free, or private for a Private Space (BL-094; premium is reserved).</summary>
     public string? Kind { get; set; }
     /// <summary>Optional display name; null shows the template's name.</summary>
     public string? Name { get; set; }
@@ -116,7 +116,7 @@ public sealed class SpaceTemplate
     public List<string> ItemTypes { get; set; } = [];
     /// <summary>My Life: no productivity pressure, so no overdue counters.</summary>
     public bool PressureFree { get; set; }
-    /// <summary>Health: stays out of analytics, notification previews and suggestions.</summary>
+    /// <summary>Health and every Private Space: stays out of analytics, notification previews and suggestions.</summary>
     public bool Sensitive { get; set; }
 
     public bool Allows(string itemType) => ItemTypes.Contains(itemType);
@@ -161,6 +161,11 @@ public static class SpaceRules
     public const string Active = "active";
     public const string Archived = "archived";
 
+    public const string Free = "free";
+    /// <summary>A Private Space (BL-094, backend ADR 0011): provisioned by an operator assignment and claimed; never created here.</summary>
+    public const string Private = "private";
+    public const string PrivateIdPrefix = "spp_";
+
     public const string Goal = "goal";
     public const string Milestone = "milestone";
     public const string Routine = "routine";
@@ -187,6 +192,35 @@ public static class SpaceRules
 
     public static SpaceTemplate? Template(string id) => Templates.FirstOrDefault(t => t.Id == id);
 
+    /// <summary>
+    /// The approved private templates this version knows (backend tasks.PrivateSpaceTemplates; not in the public
+    /// catalogue, never offered for enabling). Private Spaces are owner-only, so they are sensitive like Health.
+    /// </summary>
+    public static IReadOnlyList<SpaceTemplate> PrivateTemplates { get; } =
+    [
+        new SpaceTemplate
+        {
+            Id = "todelora", Kind = Private, Sensitive = true,
+            Categories = ["product_development", "production_readiness", "marketing_research", "commercial_readiness", "security_infrastructure"],
+            ItemTypes = [Goal, Milestone, Metric, Measurement, Reflection],
+        },
+    ];
+
+    /// <summary>A Private Space configuration: kind private, or the provisioned id (spp_ + 32 hex) if a record lacks the kind.</summary>
+    public static bool IsPrivate(SpaceConfig config) =>
+        config.Kind == Private || config.Id.StartsWith(PrivateIdPrefix, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The template of a configuration: a private template for a Private Space, a free one otherwise (a free record never
+    /// borrows a private template and the other way round). Null when this version does not know it.
+    /// </summary>
+    public static SpaceTemplate? TemplateFor(SpaceConfig config) => IsPrivate(config)
+        ? PrivateTemplates.FirstOrDefault(t => t.Id == config.Template)
+        : Template(config.Template);
+
+    /// <summary>Kept out of analytics, notification previews and suggestions: Health and every Private Space (known or not).</summary>
+    public static bool IsSensitive(SpaceConfig config) => IsPrivate(config) || TemplateFor(config)?.Sensitive == true;
+
     private static List<SpaceTemplate> LoadTemplates()
     {
         using var stream = typeof(SpaceRules).Assembly.GetManifestResourceStream("HeyGenda.Core.Spaces.space-templates-v1.json")
@@ -208,6 +242,7 @@ public static class SpaceRules
         "health" => "Health",
         "family" => "Family",
         "my_year" => "My Year",
+        "todelora" => "Todelora",
         _ => Humanize(template),
     };
 
@@ -220,6 +255,7 @@ public static class SpaceRules
         "health" => "Make room for wellbeing.",
         "family" => "More time together. Less to remember.",
         "my_year" => "Make this year yours. Live what you plan.",
+        "todelora" => "Your private Space. Only you can see it.",
         _ => "",
     };
 
@@ -232,6 +268,7 @@ public static class SpaceRules
         "health" => "Appointments, preventive checks and routines. Kept private: no previews, no suggestions.",
         "family" => "Shared chores, children, shopping and celebrations.",
         "my_year" => "Twelve months of plans, wishes, important dates and reflections.",
+        "todelora" => "Private to you: the work of Todelora by workstream. Not shared, no previews, no suggestions.",
         _ => "",
     };
 
@@ -241,6 +278,7 @@ public static class SpaceRules
         "preventive_checks" => "Preventive checks",
         "shared_chores" => "Shared chores",
         "personal_wishes" => "Personal wishes",
+        "security_infrastructure" => "Security and infrastructure",
         _ when key.StartsWith("custom_", StringComparison.Ordinal) => Humanize(key["custom_".Length..]),
         _ => Humanize(key),
     };
@@ -265,5 +303,5 @@ public static class SpaceRules
     public static string DisplayName(SpaceConfig config) => string.IsNullOrWhiteSpace(config.Name) ? TemplateName(config.Template) : config.Name!;
 
     /// <summary>Whether this version knows the template (a later release's Space stays readable, synced and deletable).</summary>
-    public static bool IsKnown(SpaceConfig config) => Template(config.Template) is not null;
+    public static bool IsKnown(SpaceConfig config) => TemplateFor(config) is not null;
 }

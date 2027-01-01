@@ -204,7 +204,8 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
 
         if (spaces is not null)
         {
-            foreach (var c in spaces.Configs.Where(c => !versions.ContainsKey((CloudKinds.SpaceConfig, c.Id)) && !remote.Contains((CloudKinds.SpaceConfig, c.Id))))
+            // A Private Space is never sent as a create (the cloud refuses it): one the cloud does not have stays on this PC.
+            foreach (var c in spaces.Configs.Where(c => !HeyGenda.Core.Spaces.SpaceRules.IsPrivate(c) && !versions.ContainsKey((CloudKinds.SpaceConfig, c.Id)) && !remote.Contains((CloudKinds.SpaceConfig, c.Id))))
                 await store.EnqueueAsync(CloudKinds.SpaceConfig, c.Id, false, ct).ConfigureAwait(true);
             foreach (var i in spaces.AllItems.Where(i => !versions.ContainsKey((CloudKinds.SpaceItem, i.Id)) && !remote.Contains((CloudKinds.SpaceItem, i.Id))))
                 await store.EnqueueAsync(CloudKinds.SpaceItem, i.Id, false, ct).ConfigureAwait(true);
@@ -255,6 +256,7 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
                     await FilesSinceAsync(ct).ConfigureAwait(true);
                 _runHint = null;
                 await PushAsync(tenant, ct).ConfigureAwait(true);
+                await ClaimPrivateSpacesAsync(tenant, ct).ConfigureAwait(true);
                 await PullAsync(tenant, ct).ConfigureAwait(true);
                 await MergeDuplicateTagsAsync(ct).ConfigureAwait(true);
                 if (spaces is not null)
@@ -284,6 +286,43 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
         }
 
         return Status;
+    }
+
+    private bool _privateSpacesClaimed;
+
+    /// <summary>The Private Spaces the last claim answered (BL-094; empty until a claim succeeded).</summary>
+    public IReadOnlyList<ClaimedPrivateSpace> PrivateSpaces { get; private set; } = [];
+
+    /// <summary>
+    /// Claims the Private Spaces an operator assigned to the signed-in account's verified address (BL-094, backend ADR
+    /// 0011): POST /v1/private-spaces/claim in the synced space, which is always the personal one. Idempotent on the
+    /// server, so it runs once per app start, after the push and before the pull that brings a newly provisioned Space
+    /// (its tag and configuration) to this PC. Refusals are quiet: PERSONAL_SPACE_REQUIRED, ENTITLEMENT_REQUIRED (no
+    /// sync plan), FORBIDDEN (demo) or an older server end the attempt for this run of the app; a network or server
+    /// error tries again at the next sync. Never stops the sync and never sends an address.
+    /// </summary>
+    private async Task ClaimPrivateSpacesAsync(string tenant, CancellationToken ct)
+    {
+        if (spaces is null || _privateSpacesClaimed)
+            return;
+        try
+        {
+            var answer = await api.CallAsync(HttpMethod.Post, "/v1/private-spaces/claim", null, tenant, ct).ConfigureAwait(true);
+            PrivateSpaces = (answer["private_spaces"] as JsonArray ?? []).OfType<JsonObject>()
+                .Select(o => new ClaimedPrivateSpace(o["space_config_id"]?.GetValue<string>() ?? "", o["display_name"]?.GetValue<string>() ?? "",
+                    o["template"]?.GetValue<string>() ?? "", o["new"]?.GetValue<bool>() == true))
+                .Where(p => p.SpaceConfigId.Length > 0).ToList();
+            _privateSpacesClaimed = true;
+        }
+        catch (CloudApiException e) when (!e.IsNetwork && e.Status is >= 400 and < 500 and not 401 and not 408 and not 429)
+        {
+            _privateSpacesClaimed = true;
+            System.Diagnostics.Debug.WriteLine("Private Spaces claim skipped: " + e.Code);
+        }
+        catch (CloudApiException e) when (e.Status != 401)
+        {
+            System.Diagnostics.Debug.WriteLine("Private Spaces claim deferred: " + e.Code);
+        }
     }
 
     /// <summary>The event stream said <c>revoked</c>: handled exactly like TENANT_NOT_FOUND (sync stops, data stays).</summary>
@@ -715,6 +754,11 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
                 return null;
             m["action"] = "delete";
             m["base_version"] = version.Version;
+        }
+        else if (version is null && item.EntityType == CloudKinds.SpaceConfig
+            && (current["kind"]?.GetValue<string>() == HeyGenda.Core.Spaces.SpaceRules.Private || item.EntityId.StartsWith(HeyGenda.Core.Spaces.SpaceRules.PrivateIdPrefix, StringComparison.Ordinal)))
+        {
+            return null; // a Private Space is never created through sync (422 SPACE_NOT_AVAILABLE): only a claim provisions one
         }
         else if (version is null)
         {

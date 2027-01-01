@@ -11,14 +11,19 @@ namespace HeyGenda.App.Cloud;
 /// <summary>
 /// UI side of the optional Todelora cloud: the To-do status indicator, background Cloud Sync and the Mail Archive
 /// action. The schedule is <see cref="AdaptiveSyncDriver"/> (adaptive sync, BL-098: the server's policy while it offers
-/// one, otherwise every few minutes and shortly after a local change). Everything here is a no-op until the user signs
-/// in and turns Cloud Sync on; local work never waits for the network.
+/// one, otherwise every few minutes and shortly after a local change). Signing in with email turns Cloud Sync on
+/// (<see cref="CloudAutoSync"/>); signed out, everything here is a no-op. Local work never waits for the network.
 /// </summary>
 public sealed partial class CloudController : ObservableObject
 {
     private readonly AppServices _services;
     private readonly AdaptiveSyncDriver? _adaptive;
     private bool _enabled;
+    private readonly CloudAutoSync? _auto;
+    private DispatcherTimer? _retry;
+
+    /// <summary>A short, non-blocking message for the user (shown as a toast by the window).</summary>
+    public event Action<string>? Notice;
 
     public CloudController(AppServices services)
     {
@@ -26,6 +31,8 @@ public sealed partial class CloudController : ObservableObject
         if (Engine is not null && services.CloudApi is { } api && services.TaskStore is { } syncStore)
             _adaptive = new AdaptiveSyncDriver(Engine, syncStore, api, new HeyGenda.Core.Ports.SystemClock(), async () => await SyncAsync(),
                 TimeSpan.FromMinutes(Math.Clamp(services.Config.Cloud.SyncMinutes, 1, 120)));
+        if (Engine is not null && services.CloudAccount is { } account && services.TaskStore is { } autoStore)
+            _auto = new CloudAutoSync(account, Engine, autoStore);
         if (Engine is not null)
         {
             Engine.StatusChanged += _ => Raise();
@@ -63,7 +70,7 @@ public sealed partial class CloudController : ObservableObject
     public Uri? BaseUri => Available ? _services.Config.Cloud.EffectiveUri() : null;
 
     /// <summary>Shown in the To-do toolbar only once Cloud Sync was set up.</summary>
-    public bool ShowIndicator => _enabled || Engine?.Status.State is SyncState.Paused or SyncState.AuthRequired or SyncState.ErrorPermanent;
+    public bool ShowIndicator => _enabled || Engine?.Status.State is SyncState.Paused or SyncState.AuthRequired or SyncState.ErrorPermanent or SyncState.PlanRequired;
 
     public string StatusText => Engine?.Status.State switch
     {
@@ -73,7 +80,7 @@ public sealed partial class CloudController : ObservableObject
         SyncState.Paused => "Sync paused",
         SyncState.AuthRequired or SyncState.SignInRequired => "Sign in to sync",
         SyncState.ReadOnlyPlan => "Plan ended · read-only",
-        SyncState.PlanRequired => "Plan required",
+        SyncState.PlanRequired => "Sync not available",
         SyncState.ErrorRetryable => "Will retry",
         SyncState.ErrorPermanent => "Sync stopped",
         SyncState.ReadyOff => "Cloud Sync off",
@@ -149,6 +156,8 @@ public sealed partial class CloudController : ObservableObject
                 _adaptive.Start(); // heartbeat and sync at once
             else if (_enabled)
                 await SyncAsync();
+            else
+                await AutoSyncAsync(chosen: false); // signed in but never set up (or the plan was missing): turn it on
         }
         catch (Exception ex)
         {
@@ -233,15 +242,64 @@ public sealed partial class CloudController : ObservableObject
         }
     }
 
-    public async Task<SyncStatus> EnableAsync(string tenantId)
+    /// <summary>
+    /// Turns Cloud Sync on for the signed-in account (<see cref="CloudAutoSync"/>): after a sign-in and when the user
+    /// turns it on (<paramref name="chosen"/>), at app start and on retries otherwise. Guest tasks on this PC are merged
+    /// into the account without a question; a toast says so. When the cloud or the plan does not allow it yet, the
+    /// tasks stay local and it is tried again every 15 minutes. Never throws.
+    /// </summary>
+    public async Task<AutoSyncResult?> AutoSyncAsync(bool chosen)
     {
-        var status = await Engine!.EnableAsync(tenantId);
+        if (_auto is null || Engine is null)
+            return null;
+        AutoSyncResult result;
+        try
+        {
+            await RefreshEndpointsAsync(force: false);
+            result = await _auto.RunAsync(chosen);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Debug.WriteLine("Cloud Sync start skipped: " + ex.GetType().Name);
+            result = new AutoSyncResult(AutoSyncOutcome.Failed, Engine.Status);
+        }
+
         _enabled = await Engine.EnabledAsync();
-        if (_enabled)
+        if (result.Outcome == AutoSyncOutcome.Enabled)
+        {
             _adaptive?.Start();
+            await RefreshAttachmentAccessAsync();
+            Notice?.Invoke(result.Uploaded switch
+            {
+                0 => "Cloud Sync is on",
+                1 => "Cloud Sync is on · 1 task from this PC is now in your account",
+                var n => $"Cloud Sync is on · {n} tasks from this PC are now in your account",
+            });
+        }
+        ScheduleRetry(result.Retry);
         Raise();
-        await RefreshAttachmentAccessAsync();
-        return status;
+        return result;
+    }
+
+    private void ScheduleRetry(bool retry)
+    {
+        if (!retry)
+        {
+            _retry?.Stop();
+            return;
+        }
+        if (_retry is null)
+        {
+            _retry = new DispatcherTimer { Interval = TimeSpan.FromMinutes(15) };
+            _retry.Tick += async (_, _) =>
+            {
+                _retry.Stop();
+                if (!_enabled)
+                    await AutoSyncAsync(chosen: false);
+            };
+        }
+        _retry.Stop();
+        _retry.Start();
     }
 
     private bool _asking;
@@ -309,6 +367,7 @@ public sealed partial class CloudController : ObservableObject
             await SyncAsync();
     }
 
+    /// <summary>Turns Cloud Sync off on this PC (Settings → Cloud); it stays off until turned on again or the next sign-in.</summary>
     public async Task PauseAsync()
     {
         if (_adaptive is not null)
@@ -328,6 +387,7 @@ public sealed partial class CloudController : ObservableObject
         if (_adaptive is not null)
             await _adaptive.ClosingAsync(TimeSpan.FromSeconds(2));
         _adaptive?.Stop();
+        _retry?.Stop();
         await Account!.LogoutAsync(CancellationToken.None);
         _services.SignIn.SignedIn = false;
         _enabled = false;

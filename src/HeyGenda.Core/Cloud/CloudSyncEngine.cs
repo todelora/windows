@@ -10,7 +10,7 @@ namespace HeyGenda.Core.Cloud;
 public sealed record MergePreview(int LocalTasks, int LocalLists, int LocalGroups, int LocalNotes = 0);
 
 /// <summary>
-/// Optional paid Cloud Sync of local tasks, lists and list groups (spec W3/W4). todo.db stays the source of the UI; every
+/// Cloud Sync of local tasks (free with any Todelora account, on whenever one is signed in), lists and list groups (spec W3/W4). todo.db stays the source of the UI; every
 /// local change is queued in the same transaction (<see cref="ICloudSyncStore"/>), pushed later, and changes from other
 /// devices come back through <see cref="TaskBoard.ApplyRemoteAsync"/>, so TaskBoard remains the only writer.
 /// Conflicts keep both versions; server errors never delete local data. Same protocol and rules as the Android app.
@@ -94,7 +94,7 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
     // ------------------------------------------------------------------ enable / pause
 
     /// <summary>
-    /// First sync with <paramref name="tenantId"/>, after the user confirmed the merge preview: back up todo.db, start
+    /// First sync with <paramref name="tenantId"/> (turned on automatically at sign-in, <see cref="CloudAutoSync"/>): back up todo.db, start
     /// queueing local changes, download the cloud copy, merge it (nothing is replaced or deleted), then sync.
     /// </summary>
     public async Task<SyncStatus> EnableAsync(string tenantId, CancellationToken ct = default)
@@ -141,10 +141,31 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
     /// True when this PC's data was synced with one account and another is signed in now. Syncing would mix the two
     /// accounts' data on this PC and let the next account see it (analytics spec §9.3 MIG-09), so it is refused.
     /// </summary>
+    public Task<bool> BoundToAnotherAccountAsync(CancellationToken ct = default) => OtherAccountAsync(ct);
+
     private async Task<bool> OtherAccountAsync(CancellationToken ct) =>
         await store.GetMetaAsync("bound_user", ct).ConfigureAwait(true) is { Length: > 0 } bound
         && await store.GetMetaAsync("user_id", ct).ConfigureAwait(true) is { Length: > 0 } user
         && !string.Equals(bound, user, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Tasks on this PC the cloud has never had: what turning sync on uploads (the guest data of MIG-03).</summary>
+    public async Task<int> LocalOnlyTaskCountAsync(CancellationToken ct = default)
+    {
+        var versions = await store.VersionsAsync(ct).ConfigureAwait(true);
+        return board.Tasks.Count(t => !versions.ContainsKey((CloudKinds.Task, t.Id)));
+    }
+
+    /// <summary>
+    /// The server refused sync for the space's plan (an older server: Cloud Sync is free for registered accounts now).
+    /// Nothing was set up and the tasks stay on this PC; the app tries again later.
+    /// </summary>
+    public SyncStatus PlanRefused()
+    {
+        Set(SyncState.PlanRequired, PlanRequiredMessage);
+        return Status;
+    }
+
+    public const string PlanRequiredMessage = "Cloud Sync is not available for this account on this server yet. Your tasks stay on this PC, and Todelora tries again later.";
 
     /// <summary>Stops syncing; local changes keep being queued so nothing is missed when sync resumes.</summary>
     public async Task PauseAsync(CancellationToken ct = default)
@@ -337,7 +358,7 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
         {
             var readOnly = e.Error?["entitlement_state"]?.GetValue<string>() == "read_only";
             Set(readOnly ? SyncState.ReadOnlyPlan : SyncState.PlanRequired,
-                readOnly ? "The plan ended: cloud data is read-only. New changes stay on this PC." : "Cloud Sync needs a paid plan. Your tasks stay on this PC.");
+                readOnly ? "The plan ended: cloud data is read-only. New changes stay on this PC." : PlanRequiredMessage);
         }
         else if (e.Code == "UNAUTHENTICATED" || e.Status == 401)
             Set(SyncState.AuthRequired, "Sign in again to resume Cloud Sync. Nothing was deleted.");

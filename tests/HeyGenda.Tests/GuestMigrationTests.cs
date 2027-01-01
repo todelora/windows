@@ -8,8 +8,10 @@ namespace HeyGenda.Tests;
 
 /// <summary>
 /// Data made without an account, then an account (analytics spec §9.3, MIG-01…14) on Windows. Windows keeps one local
-/// profile: signing in changes nothing on this PC, and only "Turn on Cloud Sync" merges it, into the account's own
-/// personal space, after a backup. The scenarios covered elsewhere are listed in docs/FEATURE-MAP.md.
+/// profile. Signing in with email turns Cloud Sync on (owner decision 2027-01-01, replacing MIG-03's "nothing uploads
+/// until the person chooses"): this PC's tasks, including those made as a guest, are merged into the account's own
+/// personal space after a backup, without a question (<see cref="CloudAutoSync"/>). The scenarios covered elsewhere are
+/// listed in docs/FEATURE-MAP.md.
 /// </summary>
 public sealed class GuestMigrationTests : IAsyncDisposable
 {
@@ -46,6 +48,38 @@ public sealed class GuestMigrationTests : IAsyncDisposable
             await _store.DisposeAsync();
     }
 
+    /// <summary>The account's plan as GET /v1/me/entitlements reports it; Cloud Sync is free for registered accounts.</summary>
+    private string _entitlements = """{"plan":"free","plan_name":"Free","entitlement_state":"active","features":{"sync":true,"sync_write":true}}""";
+    private HttpStatusCode _entitlementsStatus = HttpStatusCode.OK;
+    private bool _hasPersonalSpace;
+    private readonly List<string?> _createdSpaces = [];
+
+    /// <summary>Signs in on this PC (what CloudAccount.VerifyAsync leaves behind) and answers the account calls.</summary>
+    private async Task<CloudAccount> SignIn(string user)
+    {
+        _tokens.Access = "token";
+        _tokens.Refresh = "refresh-" + user;
+        await _store.SetMetaAsync("user_id", user, CancellationToken.None);
+        _cloud.Extra = (request, body) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/v1/tenants" && request.Method == HttpMethod.Get)
+                return ScriptedCloud.Json(_hasPersonalSpace ? $$"""{"tenants":[{"id":"{{Tenant}}","type":"personal","name":"Personal","role":"owner"}]}""" : """{"tenants":[]}""");
+            if (path == "/v1/tenants" && request.Method == HttpMethod.Post)
+            {
+                _createdSpaces.Add(body);
+                _hasPersonalSpace = true;
+                return ScriptedCloud.Json($$"""{"id":"{{Tenant}}","type":"personal","name":"Personal"}""", HttpStatusCode.Created);
+            }
+            if (path == "/v1/me/entitlements")
+                return ScriptedCloud.Json(_entitlements, _entitlementsStatus);
+            return null;
+        };
+        return new CloudAccount(new CloudApi(new Uri("http://127.0.0.1:9/"), _tokens, _cloud), _store);
+    }
+
+    private CloudAutoSync Auto(CloudAccount account) => new(account, _engine, _store);
+
     private IEnumerable<string> Created => _cloud.Pushes.SelectMany(p => p["mutations"]!.AsArray())
         .Where(m => m!["action"]!.GetValue<string>() == "create").Select(m => m!["resource_id"]!.GetValue<string>());
 
@@ -56,6 +90,107 @@ public sealed class GuestMigrationTests : IAsyncDisposable
         for (var i = 0; i < tasks; i++)
             ids.Add((await _board.AddTaskAsync(i % 2 == 0 ? list.Id : _board.DefaultList.Id, $"Guest task {i}")).Id);
         return ids;
+    }
+
+    /// <summary>
+    /// MIG-01, MIG-03 (owner decision 2027-01-01), MIG-07, MIG-10: signing in turns Cloud Sync on, creates the personal
+    /// space when there is none, and uploads the guest tasks once, without asking. Again, or after a restart, nothing new.
+    /// </summary>
+    [Fact]
+    public async Task Signing_in_turns_sync_on_and_uploads_the_guest_tasks_without_asking()
+    {
+        await Open();
+        var ids = await GuestData(4);
+        var account = await SignIn(UserA);
+
+        var result = await Auto(account).RunAsync(chosen: true);
+
+        Assert.Equal(AutoSyncOutcome.Enabled, result.Outcome);
+        Assert.Equal(SyncState.Synced, result.Status!.State);
+        Assert.Equal(ids.Count, result.Uploaded);
+        Assert.Contains("\"personal\"", Assert.Single(_createdSpaces)); // an explicit personal space, never another type
+        Assert.Equal(Tenant, await _store.GetMetaAsync("tenant", CancellationToken.None));
+        Assert.Equal(UserA, await _store.GetMetaAsync("bound_user", CancellationToken.None));
+        Assert.All(ids, id => Assert.Single(Created, c => c == id));
+        Assert.Equal(0, await _store.PendingCountAsync(CancellationToken.None));
+
+        var creates = Created.Count();
+        Assert.Equal(AutoSyncOutcome.AlreadyOn, (await Auto(account).RunAsync(chosen: true)).Outcome);
+        await Restart();
+        Assert.Equal(AutoSyncOutcome.AlreadyOn, (await Auto(account).RunAsync(chosen: false)).Outcome);
+        await _engine.SyncNowAsync();
+        Assert.Equal(creates, Created.Count());
+        Assert.Single(_createdSpaces); // the existing personal space is used from now on
+        Assert.Equal(ids.Count, _board.Tasks.Count(t => t.Title.StartsWith("Guest task", StringComparison.Ordinal)));
+    }
+
+    /// <summary>Signed out, Cloud Sync is off: nothing is asked of the cloud and nothing is queued.</summary>
+    [Fact]
+    public async Task Without_an_account_nothing_syncs()
+    {
+        await Open();
+        await GuestData(2);
+        _tokens.Access = null;
+        _tokens.Refresh = null;
+        var account = new CloudAccount(new CloudApi(new Uri("http://127.0.0.1:9/"), _tokens, _cloud), _store);
+
+        Assert.Equal(AutoSyncOutcome.SignedOut, (await Auto(account).RunAsync(chosen: true)).Outcome);
+        Assert.Empty(_cloud.Paths);
+        Assert.Equal(0, await _store.PendingCountAsync(CancellationToken.None));
+        Assert.False(await _engine.EnabledAsync());
+    }
+
+    /// <summary>
+    /// A server that still refuses sync for the plan (entitlements without sync, or 403 ENTITLEMENT_REQUIRED) keeps
+    /// everything local and sets nothing up; once the plan allows it, the next try turns sync on.
+    /// </summary>
+    [Fact]
+    public async Task A_server_refusing_sync_for_the_plan_keeps_everything_local_and_the_next_try_turns_it_on()
+    {
+        await Open();
+        var ids = await GuestData(3);
+        var account = await SignIn(UserA);
+
+        _entitlements = """{"plan":"free","plan_name":"Free","entitlement_state":"inactive","features":{"sync":false}}""";
+        var refused = await Auto(account).RunAsync(chosen: true);
+        Assert.Equal(AutoSyncOutcome.PlanRequired, refused.Outcome);
+        Assert.True(refused.Retry);
+        Assert.Equal(SyncState.PlanRequired, _engine.Status.State);
+
+        _entitlements = """{"error":{"code":"ENTITLEMENT_REQUIRED","message":"paid","entitlement_state":"inactive"}}""";
+        _entitlementsStatus = HttpStatusCode.Forbidden;
+        Assert.Equal(AutoSyncOutcome.PlanRequired, (await Auto(account).RunAsync(chosen: false)).Outcome);
+
+        Assert.DoesNotContain(_cloud.Paths, p => p.StartsWith("/v1/sync/", StringComparison.Ordinal));
+        Assert.Null(await _store.GetMetaAsync("tenant", CancellationToken.None));
+        Assert.Equal(0, await _store.PendingCountAsync(CancellationToken.None));
+        Assert.False(await _engine.EnabledAsync());
+
+        _entitlements = """{"plan":"free","plan_name":"Free","entitlement_state":"active","features":{"sync":true,"sync_write":true}}""";
+        _entitlementsStatus = HttpStatusCode.OK;
+        var retried = await Auto(account).RunAsync(chosen: false); // the app's retry, not a user choice
+        Assert.Equal(AutoSyncOutcome.Enabled, retried.Outcome);
+        Assert.All(ids, id => Assert.Single(Created, c => c == id));
+    }
+
+    /// <summary>Cloud Sync turned off on this PC stays off at app start; turning it on, or signing in again, resumes it.</summary>
+    [Fact]
+    public async Task Sync_turned_off_stays_off_until_turned_on_or_the_next_sign_in()
+    {
+        await Open();
+        await GuestData(1);
+        var account = await SignIn(UserA);
+        Assert.Equal(AutoSyncOutcome.Enabled, (await Auto(account).RunAsync(chosen: true)).Outcome);
+        await _engine.PauseAsync();
+
+        await Restart();
+        Assert.Equal(AutoSyncOutcome.TurnedOff, (await Auto(account).RunAsync(chosen: false)).Outcome);
+        Assert.False(await _engine.EnabledAsync());
+
+        await _board.AddTaskAsync(_board.DefaultList.Id, "Written while off");
+        Assert.Equal(AutoSyncOutcome.Enabled, (await Auto(account).RunAsync(chosen: true)).Outcome);
+        Assert.Single(Created, c => _board.FindTask(c)?.Title == "Written while off");
+        Assert.Equal(0, await _store.PendingCountAsync(CancellationToken.None));
     }
 
     /// <summary>MIG-06, MIG-07, MIG-08: an interrupted first sync keeps everything on this PC and resumes; a repeat creates nothing twice.</summary>
@@ -124,6 +259,31 @@ public sealed class GuestMigrationTests : IAsyncDisposable
         // A signs in again: sync resumes with A's space.
         await _store.SetMetaAsync("user_id", UserA, CancellationToken.None);
         Assert.Equal(SyncState.Synced, (await _engine.EnableAsync(Tenant)).State);
+    }
+
+    /// <summary>
+    /// MIG-09 with automatic sync: after the first account's sign-out, a second account signing in on this PC does not
+    /// get the first account's local data: nothing is set up and nothing is asked of its cloud, not even its spaces.
+    /// </summary>
+    [Fact]
+    public async Task Signing_in_with_another_account_does_not_sync_the_first_accounts_data()
+    {
+        await Open();
+        var ids = await GuestData(2);
+        Assert.Equal(AutoSyncOutcome.Enabled, (await Auto(await SignIn(UserA)).RunAsync(chosen: true)).Outcome);
+
+        var a = new CloudAccount(new CloudApi(new Uri("http://127.0.0.1:9/"), _tokens, _cloud), _store);
+        await a.LogoutAsync(CancellationToken.None);
+        Assert.All(ids, id => Assert.NotNull(_board.FindTask(id))); // signing out keeps the data on this PC
+        var b = await SignIn(UserB);
+        var requests = _cloud.Paths.Count;
+
+        var refused = await Auto(b).RunAsync(chosen: true);
+        Assert.Equal(AutoSyncOutcome.OtherAccount, refused.Outcome);
+        Assert.Equal(CloudSyncEngine.OtherAccountMessage, refused.Status!.Message);
+        Assert.Equal(requests, _cloud.Paths.Count);
+        Assert.False(await _engine.EnabledAsync());
+        Assert.Equal(UserA, await _store.GetMetaAsync("bound_user", CancellationToken.None));
     }
 
     /// <summary>MIG-12: a wrong or expired code changes nothing on this PC.</summary>

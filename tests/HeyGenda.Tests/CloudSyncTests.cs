@@ -167,6 +167,10 @@ public sealed class CloudSyncTests : IAsyncDisposable
 
     private IEnumerable<JsonObject> Sent => _cloud.Pushes.SelectMany(p => p["mutations"]!.AsArray().OfType<JsonObject>());
 
+    /// <summary>
+    /// Before Cloud Sync is set up (signed out, or signed in before the automatic turn-on of CloudAutoSync runs) the engine
+    /// queues and sends nothing. MIG-03 itself now expects the automatic upload at sign-in (GuestMigrationTests).
+    /// </summary>
     [Fact]
     public async Task Nothing_is_queued_or_sent_before_sync_is_turned_on()
     {

@@ -29,7 +29,7 @@ public sealed record CloudEntitlements(
         "active" => "Cloud Sync and Mail Archive are included.",
         "grace" => $"The plan has ended; everything keeps working until {EffectiveUntil?.ToLocalTime():d}.",
         "read_only" => "The plan has ended: cloud data and the archive are read-only. New changes stay on this PC.",
-        _ => "Free. Cloud Sync and Mail Archive are paid features.",
+        _ => "Free. Cloud Sync is included; Mail Archive is part of the paid plans.",
     };
 }
 

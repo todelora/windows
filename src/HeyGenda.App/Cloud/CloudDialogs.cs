@@ -29,7 +29,7 @@ public static class CloudDialogs
             return;
         }
 
-        page.Children.Add(Dialogs.Note("Optional. Todelora works fully on this PC without an account. A paid plan adds Cloud Sync of your tasks with your other devices, and a cloud Mail Archive."));
+        page.Children.Add(Dialogs.Note("Optional. Todelora works fully on this PC without an account. Signing in turns on Cloud Sync of your tasks with your other devices, free. A paid plan adds a cloud Mail Archive."));
         async Task Redraw() => await RenderAsync(page, model);
 
         if (!await cloud.Account.IsSignedInAsync(CancellationToken.None))
@@ -85,22 +85,31 @@ public static class CloudDialogs
         page.Children.Add(status);
         if (!rights.Sync)
         {
-            page.Children.Add(Dialogs.Note("Cloud Sync needs a paid plan. Your tasks stay on this PC."));
+            // Sync is free for registered accounts; only a server that has not caught up refuses it. Tried again later.
+            page.Children.Add(Dialogs.Note(CloudSyncEngine.PlanRequiredMessage));
+        }
+        else if (!enabled && await engine.TenantAsync() is null && !await engine.BoundToAnotherAccountAsync())
+        {
+            // Signed in but not set up yet (offline at sign-in, or the plan allows sync now): turn it on, as at sign-in.
+            status.Text = "Turning on Cloud Sync…";
+            if ((await cloud.AutoSyncAsync(chosen: false))?.Outcome == AutoSyncOutcome.Enabled)
+            {
+                await Redraw();
+                return;
+            }
+            status.Text = cloud.StatusDetail;
+            page.Children.Add(Dialogs.ButtonRow(Dialogs.Primary("Try again", async () => { await cloud.AutoSyncAsync(chosen: true); await Redraw(); })));
         }
         else if (!enabled)
         {
-            var preview = engine.Preview();
-            page.Children.Add(Dialogs.Note($"Turning it on merges this PC's {preview.LocalTasks} tasks in {preview.LocalLists} lists with the tasks already in your cloud. Nothing is replaced or deleted, and a copy of todo.db is saved in the backups folder first."));
+            page.Children.Add(Dialogs.Note("Cloud Sync is off on this PC. Turning it on merges this PC's tasks with your cloud tasks; nothing is replaced or deleted, and a copy of todo.db is saved in the backups folder first."));
             page.Children.Add(Dialogs.ButtonRow(Dialogs.Primary("Turn on Cloud Sync", async () =>
             {
-                var owner = Window.GetWindow(page);
-                if (Dialogs.Alert(owner, $"Merge {preview.LocalTasks} tasks from this PC with your cloud tasks?\n\nNothing is deleted. A backup of todo.db is made first.", "Turn on Cloud Sync", MessageBoxButton.OKCancel) != MessageBoxResult.OK)
-                    return;
                 status.Text = "Merging… this can take a moment.";
-                var result = await cloud.EnableAsync(space.Id);
+                var result = await cloud.AutoSyncAsync(chosen: true);
                 await Redraw();
-                if (result.State != SyncState.Synced)
-                    Dialogs.Alert(owner, result.Message ?? cloud.StatusText, "Cloud Sync");
+                if (result?.Status is { State: not SyncState.Synced } problem)
+                    Dialogs.Alert(Window.GetWindow(page), problem.Message ?? cloud.StatusText, "Cloud Sync");
             })));
         }
         else
@@ -109,7 +118,7 @@ public static class CloudDialogs
                 page.Children.Add(Dialogs.Note("Your plan has ended: changes from other devices still arrive, but new changes stay on this PC until you renew."));
             page.Children.Add(Dialogs.ButtonRow(
                 Dialogs.Primary("Sync now", async () => { status.Text = "Syncing…"; await cloud.SyncAsync(); await Redraw(); }),
-                Dialogs.Button("Pause", async () => { await cloud.PauseAsync(); await Redraw(); })));
+                Dialogs.Button("Turn off", async () => { await cloud.PauseAsync(); await Redraw(); })));
             await SyncScheduleUi.AddAsync(page, cloud); // adaptive sync preference (BL-098)
             if (cloud.Engine is { } syncEngine)
             {
@@ -189,7 +198,7 @@ public static class CloudDialogs
         }
 
         page.Children.Add(Dialogs.Subtitle("Session"));
-        page.Children.Add(Dialogs.Note("Logging out keeps every task, message and setting on this PC. Cloud Sync pauses until you sign in again."));
+        page.Children.Add(Dialogs.Note("Logging out keeps every task, message and setting on this PC. Cloud Sync is off until you sign in again."));
         page.Children.Add(Dialogs.ButtonRow(
             Dialogs.Button("Manage account online", () => Open(new Uri(cloud.BaseUri!, "account/"))),
             Dialogs.Button("Log out", async () => { await cloud.LogoutAsync(); await Redraw(); })));
@@ -235,7 +244,9 @@ public static class CloudDialogs
             {
                 var created = await cloud.Account!.VerifyAsync(email.Text, challenge, code.Text, CancellationToken.None);
                 cloud.SignedIn(created);
-                await cloud.SyncAsync();
+                feedback.Text = "Signed in. Turning on Cloud Sync…";
+                // Signing in turns Cloud Sync on and merges this PC's tasks into the account (owner decision 2027-01-01).
+                await cloud.AutoSyncAsync(chosen: true);
                 await cloud.RefreshAttachmentAccessAsync();
                 await redraw();
             }

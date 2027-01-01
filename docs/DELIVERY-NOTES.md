@@ -11,6 +11,12 @@ This is the release history, with what was verified for each release and what wa
 
 **Test machine:** one PC running Windows build 10.0.26300 (DisplayVersion 26H2). That is the only OS any release was launched on.
 
+## Unreleased: Cloud Sync on at sign-in (2027-01-01)
+
+- Signing in with email turns Cloud Sync on: the personal space is found or created, the tasks on this PC (also those made before signing in) are merged into the account without a question, and a toast says how many. This replaces the "Turn on Cloud Sync" confirmation (owner decision 2027-01-01, replacing analytics spec §9.3 MIG-03). Backup first, no duplicates, the Private Spaces claim runs in the same sync. See [CLOUD.md](CLOUD.md).
+- Another account on the same PC still never gets the first account's data (MIG-09). Signed out, nothing syncs; logging out keeps the data.
+- Settings → Cloud: **Pause** is now **Turn off**; it stays off until turned on again or the next sign-in. Cloud Sync is described as free for registered accounts; a server that still refuses it for the plan keeps everything local and is tried again every 15 minutes.
+
 ## Unreleased: split from the monorepo (2026-11-23)
 
 - The Windows app moved from `apps/windows` in the `heygenda` monorepo to the root of this repository. The Inno Setup `AppId`, the `%LOCALAPPDATA%londra1` data folder, and all project names are unchanged.

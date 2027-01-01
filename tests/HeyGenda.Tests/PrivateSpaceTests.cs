@@ -143,6 +143,30 @@ public sealed class PrivateSpaceTests : IAsyncDisposable
         Assert.Equal([Tenant, Tenant], _claims);
     }
 
+    /// <summary>The automatic Cloud Sync at sign-in (CloudAutoSync) claims too: in the personal space, in its first run.</summary>
+    [Fact]
+    public async Task Turning_sync_on_automatically_at_sign_in_claims_the_Private_Spaces()
+    {
+        await OpenAsync();
+        await _store.SetMetaAsync("user_id", "01a209c9-4fe9-7666-a5f5-0000000000aa", CancellationToken.None);
+        var claim = _cloud.Extra!;
+        _cloud.Extra = (request, body) => request.RequestUri!.AbsolutePath switch
+        {
+            "/v1/tenants" => ScriptedCloud.Json($$"""{"tenants":[{"id":"{{Tenant}}","type":"personal","name":"Personal","role":"owner"}]}"""),
+            "/v1/me/entitlements" => ScriptedCloud.Json("""{"plan":"free","plan_name":"Free","entitlement_state":"active","features":{"sync":true,"sync_write":true}}"""),
+            _ => claim(request, body),
+        };
+        _cloud.BootstrapItems = $"[{ListRecord("d")}]";
+        _cloud.Changes = $"[{TagRecord(TagId, "Todelora")},{Feed("space_config", SpaceId, 1, PrivateConfig())}]";
+        var account = new CloudAccount(new CloudApi(new Uri("http://127.0.0.1:9/"), _tokens, _cloud), _store);
+
+        var result = await new CloudAutoSync(account, _engine, _store).RunAsync(chosen: true);
+
+        Assert.Equal(AutoSyncOutcome.Enabled, result.Outcome);
+        Assert.Equal([Tenant], _claims);
+        Assert.Equal([SpaceId], _spaces.PrivateSpaces.Select(c => c.Id));
+    }
+
     [Theory]
     [InlineData(HttpStatusCode.Conflict, "PERSONAL_SPACE_REQUIRED")]
     [InlineData(HttpStatusCode.Forbidden, "ENTITLEMENT_REQUIRED")]

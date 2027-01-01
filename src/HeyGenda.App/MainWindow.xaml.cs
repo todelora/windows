@@ -53,6 +53,7 @@ public partial class MainWindow : Window
             UpdateStatusDot();
         };
         model.SettingsRequested += () => Dialogs.ShowSettings(this, model);
+        model.Cloud.Notice += text => model.Todo.Toast(text); // e.g. "Cloud Sync is on" after signing in
         Loaded += async (_, _) => { model.Track(HeyGenda.Core.Telemetry.UsageEvent.Launched(first: false)); await model.Cloud.StartAsync(); };
         model.AccountRequested += account => Dialogs.ShowAccount(this, model, account);
         model.ConnectionChanged += UpdateStatusDot;

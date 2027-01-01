@@ -1,9 +1,9 @@
 # Todelora cloud on Windows (optional)
 
-Todelora works fully without an account. Signing in to a Todelora account adds, on paid plans:
+Todelora works fully without an account. Signing in to a Todelora account with email adds:
 
-- **Cloud Sync:** tasks, lists, list groups, notes, note folders and note pictures, shared with the Android app and other PCs.
-- **Mail Archive:** cloud copies of messages you choose, with search.
+- **Cloud Sync** (free for every registered account, on as soon as you sign in): tasks, lists, list groups, notes, note folders and note pictures, shared with the Android app and other PCs.
+- **Mail Archive** (paid plans): cloud copies of messages you choose, with search.
 
 Everything is in **Settings → Cloud**. When Cloud Sync is on, a status button appears in the To-do toolbar. Every behavior with its code and tests: [FEATURE-MAP.md](FEATURE-MAP.md) (sections 8 and 9).
 
@@ -13,6 +13,7 @@ Everything is in **Settings → Cloud**. When Cloud Sync is on, a status button 
 | --- | --- |
 | HTTP client: HTTPS only (plain HTTP only for loopback), bearer auth, one refresh at a time, `X-Request-ID` | `src/HeyGenda.Core/Cloud/CloudApi.cs` |
 | Email-code sign-in, spaces, entitlements, plans, devices, log out | `CloudAccount.cs` |
+| Cloud Sync on at sign-in: personal space, guest merge, plan and other-account checks | `CloudAutoSync.cs` |
 | Sync engine: outbox push, then pull, conflicts, bootstrap merge | `CloudSyncEngine.cs` |
 | Mail Archive client | `ArchiveClient.cs` |
 | Outbox, versions, cursor and issues (todo.db schema 3; schema 5 adds the conflict copy of a note to its issue) | `src/HeyGenda.Persistence/SqliteTaskStore.cs` |
@@ -28,8 +29,15 @@ Everything is in **Settings → Cloud**. When Cloud Sync is on, a status button 
 - **Conflicts keep both versions.** The cloud version keeps the original id, and the local version becomes a new item named "… (conflict copy)". The conflict is listed under **Sync issues**. The copy is pushed in the same sync run.
 - **Note conflicts can be resolved.** The issue remembers the note's conflict copy. A banner above the note, or **Compare** in Sync issues, opens both versions side by side; the user keeps one, combines both into the note, or keeps both. The copy goes to Trash and the result syncs under the original id.
 - **Pictures.** Note pictures are uploaded before the note that uses them (by SHA-256, so each is uploaded once) and downloaded after a pull when a note needs them. Pushes are sent in batches of about 6 MB.
+- **On when signed in** (owner decision 2027-01-01; replaces the consent rule of analytics spec AL1-SPEC-0011 §9.3 MIG-03). Signing in with email turns Cloud Sync on, without a question (`CloudAutoSync`, called by `CloudController.AutoSyncAsync`):
+  - The account's personal space is used, or created with `POST /v1/tenants` `{"type":"personal"}` when there is none. Never a family or organization space (MIG-10).
+  - The tasks on this PC, including those made before signing in, are merged into the account as described below, and syncing starts. A toast says "Cloud Sync is on · N tasks from this PC are now in your account". The same run claims the Private Spaces (below).
+  - Data this PC synced with one account is never synced with another (MIG-09): when a different account signs in, nothing is set up, nothing is asked of its cloud, and the Cloud page says so.
+  - Signed out, nothing syncs. Logging out keeps every task on this PC; Cloud Sync is off until the next sign-in.
+  - **Turn off** on the Cloud page stops syncing on this PC (changes keep being queued). It stays off at the next app start; **Turn on Cloud Sync**, or signing in again, turns it back on.
+  - When the cloud cannot be reached at sign-in, or a server refuses sync for the plan, everything stays local and the app tries again every 15 minutes, at the next start and when the Cloud page opens.
 - **Turning sync on.** First, todo.db is copied to `backups\todo-before-cloud-*.db`. Then the cloud copy is downloaded and merged; nothing is replaced or deleted. A local default list that has never synced hands its tasks over to the cloud's default list, so each person has exactly one default list.
-- **Plans.** The server's entitlements decide what is allowed. When a plan ends (`grace`, then `read_only`), nothing on the PC is deleted; new changes stay queued locally.
+- **Plans.** The server's entitlements decide what is allowed. Cloud Sync is free for registered accounts; an older server that refuses it (`features.sync` false, or `403 ENTITLEMENT_REQUIRED`) leaves the tasks on this PC with "Cloud Sync is not available for this account on this server yet", and it is tried again later. When a paid plan ends (`grace`, then `read_only`), nothing on the PC is deleted; new changes stay queued locally.
   - Access errors (`TENANT_NOT_FOUND`) turn Cloud Sync off and keep the data.
   - Network errors show the "Offline" state.
 - **Secrets.** The refresh token is stored with DPAPI (`secrets\heygenda-cloud`), never in todo.db, config.json or logs. The access token is kept in memory only.
@@ -103,6 +111,7 @@ With the default address the app learns its endpoints from the signed discovery 
 ## Tests
 
 - `tests/HeyGenda.Tests/AdaptiveSyncTests.cs` covers adaptive sync against the same scripted server: policy and fallback, stamping and composition, automatic resolution, event parsing, backoff and the driver.
+- `tests/HeyGenda.Tests/GuestMigrationTests.cs` covers guest data and the account (analytics spec §9.3): sync on at sign-in with the guest tasks uploaded once, nothing while signed out, a server refusing sync for the plan and the retry, turned off stays off, another account (MIG-09), interrupted merges, large datasets. `PrivateSpaceTests` checks that the automatic turn-on claims the Private Spaces.
 - `tests/HeyGenda.Tests/CloudSyncTests.cs` runs against a scripted server and is always run. It covers the merge on enable, merge patches, conflicts, pull safety, restart, plan, access and offline errors, deletes, the HTTPS rule, and entitlements.
 - `tests/HeyGenda.Tests/CloudLiveTests.cs` is opt-in and drives a PC data folder step by step against a running backend devserver:
 

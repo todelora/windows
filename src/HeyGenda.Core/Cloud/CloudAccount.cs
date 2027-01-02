@@ -6,22 +6,33 @@ public sealed record CloudSpace(string Id, string Type, string Name, string Role
 
 public sealed record CloudPlan(string Code, string Name, long PriceCents, string Currency, string Interval, bool StartingAt, string PriceStatus, IReadOnlyList<string> Features);
 
-/// <summary>Effective rights in a space, exactly as the server reports them (the server is authoritative).</summary>
+/// <summary>
+/// Effective rights in a space, exactly as the server reports them (the server is authoritative). HostedTasksLimit and
+/// CloudBytesLimit are the plan limits of hosted data (backend D-034, D-048; Free: 10,000 tasks and 50,000,000 bytes per
+/// owner in the personal space); null means no plan limit is enforced (paid plans). HostedTasks, CloudBytes and
+/// RecordBytes are what counts towards them.
+/// </summary>
 public sealed record CloudEntitlements(
     string Plan, string PlanName, string State, bool Sync, bool SyncWrite, bool Archive, bool ArchiveIngest, bool ArchiveSearch,
-    DateTimeOffset? EffectiveUntil, bool ManageBilling, long ArchiveMessages, long ArchiveBytes)
+    DateTimeOffset? EffectiveUntil, bool ManageBilling, long ArchiveMessages, long ArchiveBytes,
+    long? HostedTasksLimit = null, long? CloudBytesLimit = null, long HostedTasks = 0, long CloudBytes = 0, long RecordBytes = 0)
 {
+    /// <summary>The plan limits hosted data (Free): the Cloud page shows usage against them.</summary>
+    public bool HasPlanLimits => HostedTasksLimit is not null || CloudBytesLimit is not null;
+
     public static CloudEntitlements From(JsonObject o)
     {
         bool F(string key) => o["features"]?[key]?.GetValue<bool>() == true;
         long U(string key) => o["usage"]?[key]?.GetValue<long>() ?? 0;
+        long? L(string key) => o["limits"]?[key] is JsonValue v && v.TryGetValue<long>(out var n) && n > 0 ? n : null;
         var until = o["effective_until"]?.GetValue<string>();
         return new CloudEntitlements(
             o["plan"]?.GetValue<string>() ?? "free", o["plan_name"]?.GetValue<string>() ?? "Free", o["entitlement_state"]?.GetValue<string>() ?? "inactive",
             F("sync"), F("sync_write"), F("mail_archive"), F("archive_ingest"), F("archive_search"),
             until is null ? null : DateTimeOffset.Parse(until, System.Globalization.CultureInfo.InvariantCulture),
             o["entitlements"] is JsonArray list && list.Any(item => item?.GetValue<string>() == "billing.manage"),
-            U("archive_messages"), U("archive_bytes"));
+            U("archive_messages"), U("archive_bytes"),
+            L("hosted_tasks"), L("cloud_bytes"), U("hosted_tasks"), U("cloud_bytes"), U("record_bytes"));
     }
 
     public string Describe() => State switch

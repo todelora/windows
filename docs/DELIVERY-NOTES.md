@@ -11,6 +11,12 @@ This is the release history, with what was verified for each release and what wa
 
 **Test machine:** one PC running Windows build 10.0.26300 (DisplayVersion 26H2). That is the only OS any release was launched on.
 
+## Unreleased: Free plan limits (2027-01-02)
+
+- Backend D-048 (PLAN-LIM-01, todelora/backend #40): Free keeps up to 10,000 tasks and 50 MB in the cloud. On Free, Settings → Cloud → **Cloud usage** shows tasks and storage against these limits, with accessible progress bars. It is hidden on paid plans, and the plan list shows no byte amounts (D-034). See [CLOUD.md](CLOUD.md#free-plan-limits-d-048-plan-lim-01).
+- A change refused with `LIMIT_REACHED` or `STORAGE_QUOTA_EXCEEDED` for the plan stays on this PC in the outbox, with the server's message under Sync issues. It is not retried until the entitlements show room or the plan changes. The same holds for a note picture or a task file refused with `507 hosted_bytes`, which was a "the cloud is busy" retry loop before. Technical caps (no `error.limit`) are reported as before.
+- Verified with unit tests against a scripted server (`PlanLimitsTests`, `NotesTests.A_picture_over_the_free_storage_…`). Not verified against the DEV backend or in the running app. No screen in the visual baselines changed: the Cloud page needs a signed-in account and is not in the screen set.
+
 ## Unreleased: Cloud Sync on at sign-in (2027-01-01)
 
 - Signing in with email turns Cloud Sync on: the personal space is found or created, the tasks on this PC (also those made before signing in) are merged into the account without a question, and a toast says how many. This replaces the "Turn on Cloud Sync" confirmation (owner decision 2027-01-01, replacing analytics spec §9.3 MIG-03). Backup first, no duplicates, the Private Spaces claim runs in the same sync. See [CLOUD.md](CLOUD.md).

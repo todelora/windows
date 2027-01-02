@@ -46,7 +46,7 @@ Everything is in **Settings → Cloud**. When Cloud Sync is on, a status button 
   - Other devices' files download when opened, after a hash check, and are kept as `task-files\cloud\<sha>`.
   - Files attached before Cloud Sync handled attachments stay on this PC until the user agrees to upload them. This is asked once and can be changed on the Cloud page. Until then, their hash is not sent.
   - Opening a file never runs it. Only passive types whose bytes match their extension open, from a copy carrying the Mark of the Web; anything else is Save as only.
-  - Upload failures show the reason with **Retry**. A busy server (`503`/`429`) keeps the file and the task queued.
+  - Upload failures show the reason with **Retry**. A busy server (`503`/`429`) keeps the file and the task queued. A file refused for the Free plan's storage waits for room (see Free plan limits).
   - On a conflict, attachments merge three-way; see the backend `contract/fixtures/todo-v1/merge-attachments.json`.
 - **Not synced:**
   - Mail, contacts and per-device reminder delivery state.
@@ -90,6 +90,23 @@ Backend ADR 0011 and `docs/runbooks/private-spaces.md` §2. A Private Space is a
 - **Shown.** The Space shows its `name`. It is pinned next to My Day by default, and it is listed under Spaces → Private Spaces, never among the Spaces that can be turned on. The owner can unpin, move, rename, archive (and restore), export the tasks (a to-do JSON export that imports again) and delete it. Deleting is final. Edits are merge patches, and `template`, `kind` and `tagId` are never changed. A private record the cloud does not have is never sent as a create (`MutationForAsync`, bootstrap).
 - **Unknown templates.** A Private Space of a template this version does not know is shown by its name, with its tasks, read-only. It stays synced and can be deleted.
 - **Tasks and privacy.** Its tasks are ordinary tasks in their lists, My Day and Planned, and each is counted once. A task linked to the Space's tag or one of its category tags is sensitive, like Health, even while the Space is archived: no title or date in reminder previews, and no usage statistics. Plan for me sends only what the person types. Shared lists are separate records, and Windows has no share sheet for tasks.
+
+## Free plan limits (D-048, PLAN-LIM-01)
+
+Backend decision D-048 and FEATURE-MAP PLAN-LIM-01 (todelora/backend `docs/API.md`). On Free the server keeps up to **10,000 tasks** (completed included) and **50 MB** (50,000,000 bytes: the owner's records, note pictures and task files, one total) per owner in the personal space. Paid plans have no plan limit (only the technical caps).
+
+| Part | Where |
+| --- | --- |
+| Entitlements: `limits.hosted_tasks`, `limits.cloud_bytes` (null on paid plans), `usage.hosted_tasks`, `usage.cloud_bytes`, `usage.record_bytes` | `CloudEntitlements` in `src/HeyGenda.Core/Cloud/CloudAccount.cs` |
+| Plan limit or technical cap, usage lines, byte amounts, the hold kept in `sync_meta` `limit_hold` | `src/HeyGenda.Core/Cloud/PlanLimits.cs` (`PlanLimits`, `LimitHold`) |
+| Holding and releasing changes | `CloudSyncEngine` (`ReviewHoldAsync`, `HoldItemAsync`, `HoldFileAsync`) |
+| Settings → Cloud → Cloud usage | `CloudDialogs.AddUsage` |
+
+- **Cloud usage.** On Free, the Cloud page shows "Tasks in the cloud: 1,234 of 10,000 tasks" and "Cloud storage: 12.4 MB of 50 MB", each with a progress bar that screen readers announce with the same text. At a limit it says that what is in the cloud stays, new changes wait on this PC, and deleting tasks, notes or pictures frees room. Paid plans (limits null) show nothing here. Byte amounts are never shown on the plan list (D-034).
+- **Plan limit or technical cap.** A REST error with `error.limit` (`hosted_tasks` with `422 LIMIT_REACHED`, `hosted_bytes` with `507 STORAGE_QUOTA_EXCEEDED`) is the plan's limit. The same codes without it are technical caps. Push results carry only the code and the message, so the app reads `limit` when it is there. Otherwise `STORAGE_QUOTA_EXCEEDED` on a record is the plan's bytes, and `LIMIT_REACHED` on a task is the plan's task limit when the entitlements have one (the technical task cap, 50,000, is higher than the Free limit).
+- **Held on this PC.** A change refused by the plan stays in the outbox, so nothing is lost and later edits join it. It is not sent again, and its server message is listed once under **Sync issues**, followed by "It is still on this PC and syncs by itself once there is room in the cloud or the plan changes." The status says "N changes stay on this PC until there is room in the cloud". Deletes always go.
+- **Pictures and files.** A note picture refused with `507` and `hosted_bytes` holds its note, with the picture, on this PC. A task file refused that way is marked failed with the server's message in the task details and under Sync issues. It is not uploaded again, and the task itself still syncs. A `507` without `error.limit` (a space quota of files) is a refusal like a `4xx`, and a `507` never reads "the cloud is busy".
+- **Release, never a loop.** While something is held, each sync reads `GET /v1/me/entitlements` once, and only then. Everything held goes in that sync when one of these is true: the plan or a limit changed (an upgrade has no limits), there is room for a task again, or the stored bytes went down since the hold (something was deleted anywhere). Held files are queued again with their tasks. Without a change like that, nothing is resent. One large change that does not fit is not retried at every sync, and a change refused again is held again with the new usage.
 
 ## Configuration
 

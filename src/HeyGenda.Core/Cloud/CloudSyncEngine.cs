@@ -271,6 +271,9 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
             {
                 Set(SyncState.Syncing);
                 FilesSyncOn = true;
+                _runRights = null;
+                _runRightsRead = false;
+                _tenant = tenant;
                 if (spaces is not null)
                     await spaces.EnsureLoadedAsync().ConfigureAwait(true);
                 if (taskFiles is not null)
@@ -293,8 +296,9 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
                     if (_runHint is { PullNow: true })
                         await PullAsync(tenant, ct).ConfigureAwait(true);
                 }
+                await SnapshotHoldAsync(tenant, ct).ConfigureAwait(true);
                 var pending = await store.PendingCountAsync(ct).ConfigureAwait(true);
-                Set(SyncState.Synced, pending > 0 ? $"{pending} changes still waiting" : null, synced: true);
+                Set(SyncState.Synced, WaitingMessage(pending, HeldCount), synced: true);
             }
         }
         catch (CloudApiException e)
@@ -367,6 +371,8 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
             _ = store.SetMetaAsync("sync_enabled", null, CancellationToken.None);
             Set(SyncState.ErrorPermanent, "You no longer have access to this space. Sync stopped; your tasks are kept on this PC.");
         }
+        else if (e.Code is PlanLimits.StorageQuotaExceeded or PlanLimits.LimitReached)
+            Set(SyncState.ErrorPermanent, "Not synced: " + e.Message + " Your changes are kept on this PC.");
         else if (e.Status is >= 500 or 429 or 408)
             Set(SyncState.ErrorRetryable, "The cloud is busy. Todelora will retry.");
         else
@@ -374,11 +380,161 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
         return Status;
     }
 
+    // ------------------------------------------------------------------ plan limits (D-048, PLAN-LIM-01)
+
+    private const string HoldKey = "limit_hold";
+    private LimitHold? _hold;
+    private CloudEntitlements? _runRights;
+    private bool _runRightsRead;
+    private bool _holdChanged;
+    private string? _tenant;
+
+    /// <summary>Changes the plan's limits keep on this PC (outbox items still waiting; as of the last sync).</summary>
+    public int HeldCount => _hold?.Items.Count ?? 0;
+
+    /// <summary>Task files the plan's storage refused (kept on this PC, not retried until there is room).</summary>
+    public int HeldFileCount => _hold?.Files.Count ?? 0;
+
+    public static string? WaitingMessage(int pending, int held)
+    {
+        var waiting = Math.Max(0, pending - held);
+        var rest = waiting > 0 ? $"{waiting} changes still waiting" : null;
+        if (held == 0)
+            return rest;
+        var kept = held == 1 ? "1 change stays" : $"{held} changes stay";
+        return $"{kept} on this PC until there is room in the cloud (see Sync issues)." + (rest is null ? "" : " " + rest + ".");
+    }
+
+    /// <summary>GET /v1/me/entitlements once per run, only when a limit is involved. Null when it cannot be read.</summary>
+    private async Task<CloudEntitlements?> RightsAsync(string tenant, CancellationToken ct)
+    {
+        if (_runRightsRead)
+            return _runRights;
+        try
+        {
+            _runRights = CloudEntitlements.From(await api.CallAsync(HttpMethod.Get, "/v1/me/entitlements", null, tenant, ct).ConfigureAwait(true));
+        }
+        catch (Exception e) when (e is CloudApiException or InvalidOperationException or FormatException)
+        {
+            _runRights = null;
+        }
+        _runRightsRead = true;
+        return _runRights;
+    }
+
+    private async Task<LimitHold> LoadHoldAsync(CancellationToken ct) =>
+        _hold ??= LimitHold.Parse(await store.GetMetaAsync(HoldKey, ct).ConfigureAwait(true));
+
+    private Task SaveHoldAsync(CancellationToken ct) =>
+        store.SetMetaAsync(HoldKey, _hold is null || _hold.IsEmpty ? null : _hold.ToJson(), ct);
+
+    /// <summary>
+    /// Before a push: forgets held changes that are gone (deleted, or the file is no longer attached) and, when the
+    /// entitlements show room again or the plan changed, lets everything held go in this push. Files are queued again
+    /// with the tasks that list them. Costs one entitlements request per run, and only while something is held.
+    /// </summary>
+    private async Task ReviewHoldAsync(string tenant, CancellationToken ct)
+    {
+        var hold = await LoadHoldAsync(ct).ConfigureAwait(true);
+        if (hold.IsEmpty)
+            return;
+        // A deleted change is no longer held: deletes always go.
+        var queued = (await store.OutboxAsync(ct).ConfigureAwait(true)).Where(i => !i.Deleted)
+            .Select(i => LimitHold.Key(i.EntityType, i.EntityId)).ToHashSet(StringComparer.Ordinal);
+        var attached = board.Tasks.SelectMany(t => t.Attachments).Select(a => a.Sha256).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        var pruned = hold.Items.Keys.Where(k => !queued.Contains(k)).ToList();
+        pruned.ForEach(k => hold.Items.Remove(k));
+        var prunedFiles = hold.Files.RemoveWhere(f => !attached.Contains(f));
+        if (hold.IsEmpty || pruned.Count + prunedFiles > 0)
+            await SaveHoldAsync(ct).ConfigureAwait(true);
+        // Something was refused earlier in this run: there is no room now, so the second push of a run never resends it.
+        if (hold.IsEmpty || _holdChanged || await RightsAsync(tenant, ct).ConfigureAwait(true) is not { } rights)
+            return;
+        if (hold.Plan is null)
+        {
+            hold.Snapshot(rights);
+            await SaveHoldAsync(ct).ConfigureAwait(true);
+            return;
+        }
+        if (!hold.ShouldRelease(rights))
+            return;
+
+        var files = hold.Files.ToList();
+        hold.Items.Clear();
+        hold.Files.Clear();
+        await SaveHoldAsync(ct).ConfigureAwait(true);
+        if (files.Count == 0)
+            return;
+        var failed = await FailedTaskFilesAsync(ct).ConfigureAwait(true);
+        files.ForEach(f => failed.Remove(f));
+        await store.SetMetaAsync("task_files_failed", failed.Count == 0 ? null : JsonSerializer.Serialize(failed), ct).ConfigureAwait(true);
+        _failedSeen = failed;
+        foreach (var task in board.Tasks.Where(t => t.Attachments.Any(a => a.Sha256 is { } sha && files.Contains(sha))).ToList())
+            await board.UpdateTaskAsync(task.Id, _ => { }, "Retry files", undoable: false).ConfigureAwait(true);
+    }
+
+    /// <summary>The plan limit a rejected push result stands for, or null (a technical cap or another refusal).</summary>
+    private async Task<string?> PlanLimitOfAsync(OutboxItem item, JsonObject result, CancellationToken ct)
+    {
+        if (result["code"]?.GetValue<string>() is not (PlanLimits.LimitReached or PlanLimits.StorageQuotaExceeded))
+            return null;
+        long? tasksLimit = null;
+        if (result["limit"] is null && result["code"]?.GetValue<string>() == PlanLimits.LimitReached && item.EntityType == CloudKinds.Task && _tenant is { } tenant)
+            tasksLimit = (await RightsAsync(tenant, ct).ConfigureAwait(true))?.HostedTasksLimit;
+        return PlanLimits.PlanLimitOf(result, item.EntityType, tasksLimit);
+    }
+
+    /// <summary>
+    /// Keeps a change on this PC: its outbox row stays (nothing is lost, later edits join it), it is not sent again
+    /// until <see cref="ReviewHoldAsync"/> sees room, and the server's message is shown under sync issues once.
+    /// </summary>
+    private async Task HoldItemAsync(OutboxItem item, string limit, string? message, CancellationToken ct)
+    {
+        var hold = await LoadHoldAsync(ct).ConfigureAwait(true);
+        hold.Items[LimitHold.Key(item.EntityType, item.EntityId)] = limit;
+        _holdChanged = true;
+        await SaveHoldAsync(ct).ConfigureAwait(true);
+        await AddIssueOnceAsync(item.EntityType, item.EntityId, TitleOf(item.EntityType, item.EntityId), PlanLimits.HeldMessage(message, limit), ct).ConfigureAwait(true);
+    }
+
+    private async Task HoldFileAsync(string? taskId, TaskAttachment attachment, string message, CancellationToken ct)
+    {
+        var hold = await LoadHoldAsync(ct).ConfigureAwait(true);
+        hold.Files.Add(attachment.Sha256!);
+        _holdChanged = true;
+        await SaveHoldAsync(ct).ConfigureAwait(true);
+        var text = $"File “{attachment.FileName}” not uploaded: {message.Trim()} It stays on this PC and uploads by itself once there is room in the cloud or the plan changes.";
+        await AddIssueOnceAsync(CloudKinds.Task, taskId ?? "", taskId is null ? attachment.FileName : TitleOf(CloudKinds.Task, taskId), text, ct).ConfigureAwait(true);
+    }
+
+    private async Task AddIssueOnceAsync(string type, string id, string title, string message, CancellationToken ct)
+    {
+        if ((await store.IssuesAsync(ct).ConfigureAwait(true)).Any(i => i.EntityType == type && i.EntityId == id && i.Message == message))
+            return;
+        await store.AddIssueAsync(type, id, title, message, clock.UtcNow, ct).ConfigureAwait(true);
+    }
+
+    /// <summary>After the pushes of a run that held something: remember the plan and usage that decide the release.</summary>
+    private async Task SnapshotHoldAsync(string tenant, CancellationToken ct)
+    {
+        if (!_holdChanged || _hold is null)
+            return;
+        _holdChanged = false;
+        _runRightsRead = false; // the usage after this run's writes
+        if (await RightsAsync(tenant, ct).ConfigureAwait(true) is { } rights)
+        {
+            _hold.Snapshot(rights);
+            await SaveHoldAsync(ct).ConfigureAwait(true);
+        }
+    }
+
     // ------------------------------------------------------------------ push
 
     private async Task PushAsync(string tenant, CancellationToken ct)
     {
         _sentStamps.Clear();
+        await ReviewHoldAsync(tenant, ct).ConfigureAwait(true);
+        var hold = _hold!;
         var outbox = (await store.OutboxAsync(ct).ConfigureAwait(true))
             .OrderBy(i => CloudKinds.PushRank(i.EntityType, i.Deleted)).ThenBy(i => i.Seq).ToList();
         var versions = await store.VersionsAsync(ct).ConfigureAwait(true);
@@ -386,6 +542,9 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
         var batchBytes = 0;
         foreach (var item in outbox)
         {
+            // Kept on this PC by the plan's limit: not sent until there is room or the plan changes (deletes always go).
+            if (!item.Deleted && hold.Items.ContainsKey(LimitHold.Key(item.EntityType, item.EntityId)))
+                continue;
             var mutation = await MutationForAsync(item, versions.GetValueOrDefault((item.EntityType, item.EntityId)), ct).ConfigureAwait(true);
             if (mutation is null)
             {
@@ -397,7 +556,18 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
             }
 
             if (item.EntityType == CloudKinds.Note)
-                await UploadAssetsAsync(tenant, mutation, ct).ConfigureAwait(true);
+            {
+                try
+                {
+                    await UploadAssetsAsync(tenant, mutation, ct).ConfigureAwait(true);
+                }
+                catch (CloudApiException e) when (PlanLimits.PlanLimitOf(e) == PlanLimits.HostedBytes)
+                {
+                    // A picture does not fit in the plan's storage: the note waits on this PC with its pictures.
+                    await HoldItemAsync(item, PlanLimits.HostedBytes, e.Message, ct).ConfigureAwait(true);
+                    continue;
+                }
+            }
             if (item.EntityType == CloudKinds.Task)
                 await UploadTaskFilesAsync(tenant, mutation, ct).ConfigureAwait(true);
             var size = System.Text.Encoding.UTF8.GetByteCount(mutation.ToJsonString());
@@ -495,6 +665,9 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
             }
             if (!TaskAttachment.IsHash(attachment.Sha256) || uploaded.Contains(attachment.Sha256!))
                 continue;
+            // Refused for the plan's storage: stays on this PC, not retried until there is room or the plan changes.
+            if (_hold?.Files.Contains(attachment.Sha256!) == true)
+                continue;
             if (taskFiles.Resolve(attachment) is not { } path)
                 continue;
             var sha = attachment.Sha256!;
@@ -512,8 +685,15 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
                 failed.Remove(sha);
                 changed = true;
             }
-            // 408 UPLOAD_INCOMPLETE (the transfer broke off) is retried like 429/503, never recorded as a failure.
-            catch (CloudApiException e) when (!e.IsNetwork && e.Status is not (401 or 403 or 408 or 429) && e.Status < 500)
+            catch (CloudApiException e) when (PlanLimits.PlanLimitOf(e) == PlanLimits.HostedBytes)
+            {
+                failed[sha] = e.Message;
+                changed = true;
+                await HoldFileAsync(mutation["resource_id"]?.GetValue<string>(), attachment, e.Message, ct).ConfigureAwait(true);
+            }
+            // 408 UPLOAD_INCOMPLETE (the transfer broke off) is retried like 429/503, never recorded as a failure. A
+            // space quota of files (507 without error.limit, a technical cap) is a refusal like a 4xx.
+            catch (CloudApiException e) when (!e.IsNetwork && (e.Status is not (401 or 403 or 408 or 429) && e.Status < 500 || e.Code == PlanLimits.StorageQuotaExceeded))
             {
                 failed[sha] = e.Message;
                 changed = true;
@@ -893,6 +1073,12 @@ public sealed class CloudSyncEngine(TaskBoard board, ICloudSyncStore store, Clou
 
     private async Task HandleResultAsync(OutboxItem item, JsonObject result, CancellationToken ct)
     {
+        if (result["status"]?.GetValue<string>() == "rejected" && await PlanLimitOfAsync(item, result, ct).ConfigureAwait(true) is { } limit)
+        {
+            await HoldItemAsync(item, limit, result["message"]?.GetValue<string>(), ct).ConfigureAwait(true);
+            return;
+        }
+
         switch (result["status"]?.GetValue<string>())
         {
             case "applied" when _sentStamps.Remove(result["mutation_id"]?.GetValue<string>() ?? item.MutationId, out var stamps):

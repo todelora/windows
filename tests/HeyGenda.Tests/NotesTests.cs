@@ -237,17 +237,17 @@ public sealed class NotesTests : IAsyncDisposable
 
     // ---------------------------------------------------------------- Cloud Sync of notes
 
-    private (CloudSyncEngine Engine, ScriptedCloud Cloud, Dictionary<string, byte[]> Uploaded) Engine(TaskBoard tasks)
+    private (CloudSyncEngine Engine, ScriptedCloud Cloud, Dictionary<string, byte[]> Uploaded) Engine(TaskBoard tasks, Func<HttpResponseMessage?>? refusePut = null)
     {
         var cloud = new ScriptedCloud();
         var uploaded = new Dictionary<string, byte[]>();
-        var handler = new AssetServer(cloud, uploaded);
+        var handler = new AssetServer(cloud, uploaded, refusePut);
         var api = new CloudApi(new Uri("http://127.0.0.1:9/"), new MemoryTokens { Access = "t", Refresh = "r" }, handler);
         return (new CloudSyncEngine(tasks, _store, api, _clock, null, _notes, _assets), cloud, uploaded);
     }
 
     /// <summary>Adds the picture endpoints to the scripted sync server.</summary>
-    private sealed class AssetServer(ScriptedCloud sync, Dictionary<string, byte[]> uploaded) : HttpMessageHandler
+    private sealed class AssetServer(ScriptedCloud sync, Dictionary<string, byte[]> uploaded, Func<HttpResponseMessage?>? refusePut = null) : HttpMessageHandler
     {
         private readonly HttpMessageInvoker _sync = new(sync);
 
@@ -258,6 +258,8 @@ public sealed class NotesTests : IAsyncDisposable
                 return await _sync.SendAsync(request, cancellationToken);
             var sha = path["/v1/note-assets/".Length..];
             sync.Paths.Add(request.Method + " " + path);
+            if (request.Method == HttpMethod.Put && refusePut?.Invoke() is { } refusal)
+                return refusal;
             if (request.Method == HttpMethod.Put)
             {
                 uploaded[sha] = await request.Content!.ReadAsByteArrayAsync(cancellationToken);
@@ -268,6 +270,52 @@ public sealed class NotesTests : IAsyncDisposable
                 ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(data) }
                 : ScriptedCloud.Json("""{"error":{"code":"NOT_FOUND","message":"no"}}""", HttpStatusCode.NotFound);
         }
+    }
+
+    [Fact]
+    public async Task A_picture_over_the_free_storage_keeps_its_note_on_this_pc_without_retrying()
+    {
+        await OpenAsync();
+        var tasks = new TaskBoard(_store, _clock, TimeZoneInfo.Utc);
+        await tasks.LoadAsync();
+        var picture = await _assets.AddAsync(Png());
+        var note = await _notes.CreateAsync(title: "Holiday photos");
+        var doc = Doc("Photos");
+        ((JsonArray)doc["content"]!).Add(new JsonObject { ["type"] = "image", ["attrs"] = new JsonObject { ["assetId"] = picture.Sha256, ["width"] = 300 } });
+        await _notes.SaveContentAsync(note.Id, "Holiday photos", doc, "Photos", [picture.Sha256]);
+        const string message = "The Free plan includes 50 MB of cloud storage, and it is full. Nothing stored is affected; delete tasks, notes or pictures to make room.";
+        var full = true;
+        var puts = 0;
+        var (engine, cloud, uploaded) = Engine(tasks, () =>
+        {
+            if (!full)
+                return null;
+            puts++;
+            return ScriptedCloud.Json($$"""{"error":{"code":"STORAGE_QUOTA_EXCEEDED","message":"{{message}}","limit":"hosted_bytes","limit_value":50000000,"plan":"free"} }""",
+                HttpStatusCode.InsufficientStorage);
+        });
+        long used = 49_999_000;
+        cloud.Extra = (request, _) => request.RequestUri!.AbsolutePath == "/v1/me/entitlements"
+            ? ScriptedCloud.Json($$"""{"plan":"free","plan_name":"Free","entitlement_state":"inactive","features":{"sync":true,"sync_write":true},"limits":{"hosted_tasks":10000,"cloud_bytes":50000000},"usage":{"hosted_tasks":0,"cloud_bytes":{{used}} } }""")
+            : null;
+
+        var status = await engine.EnableAsync("01a209c9-4fe9-7666-a5f5-145014a54198");
+
+        Assert.Equal(SyncState.Synced, status.State); // not "the cloud is busy", and no retry loop
+        Assert.Equal(1, puts);
+        Assert.DoesNotContain(cloud.Pushes.SelectMany(p => p["mutations"]!.AsArray()).OfType<JsonObject>(), m => m["resource_id"]!.GetValue<string>() == note.Id);
+        Assert.Contains(message, Assert.Single(await _store.IssuesAsync(CancellationToken.None)).Message);
+        Assert.Equal(1, engine.HeldCount);
+        await engine.SyncNowAsync();
+        Assert.Equal(1, puts);
+
+        // Room was freed elsewhere: the picture and then the note go.
+        used = 20_000_000;
+        full = false;
+        await engine.SyncNowAsync();
+        Assert.Equal(Png(), uploaded[picture.Sha256]);
+        Assert.Contains(cloud.Pushes.SelectMany(p => p["mutations"]!.AsArray()).OfType<JsonObject>(), m => m["resource_id"]!.GetValue<string>() == note.Id);
+        Assert.Equal(0, engine.HeldCount);
     }
 
     [Fact]

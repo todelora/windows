@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using HeyGenda.App.ViewModels;
 using HeyGenda.App.Notes;
@@ -76,6 +77,8 @@ public static class CloudDialogs
 
             page.Children.Add(Dialogs.Note("Online payment is not open yet. Upgrades will be available from your account page."));
         }
+
+        AddUsage(page, rights);
 
         // ---- Cloud Sync
         var engine = cloud.Engine!;
@@ -202,6 +205,36 @@ public static class CloudDialogs
         page.Children.Add(Dialogs.ButtonRow(
             Dialogs.Button("Manage account online", () => Open(new Uri(cloud.BaseUri!, "account/"))),
             Dialogs.Button("Log out", async () => { await cloud.LogoutAsync(); await Redraw(); })));
+    }
+
+    /// <summary>
+    /// Free plan usage (D-048, PLAN-LIM-01): tasks and cloud storage against the plan's limits, each with a progress
+    /// bar that screen readers read as "used of limit". Not shown on paid plans (limits null). Byte amounts appear
+    /// only here, never on the plan list (D-034).
+    /// </summary>
+    private static void AddUsage(StackPanel page, CloudEntitlements rights)
+    {
+        var lines = PlanLimits.Usage(rights);
+        if (lines.Count == 0)
+            return;
+        page.Children.Add(Dialogs.Subtitle("Cloud usage"));
+        foreach (var line in lines)
+        {
+            var label = Dialogs.Note($"{line.Label}: {line.Text}");
+            label.Margin = new Thickness(0, 0, 0, 4);
+            page.Children.Add(label);
+            var bar = new ProgressBar
+            {
+                Minimum = 0, Maximum = 1, Value = line.Share, Height = 8, Width = 320, HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 0, 0, 12), Focusable = true,
+            };
+            AutomationProperties.SetName(bar, line.AccessibleName);
+            AutomationProperties.SetLabeledBy(bar, label);
+            page.Children.Add(bar);
+        }
+        page.Children.Add(Dialogs.Note(PlanLimits.AtLimit(rights)
+            ? $"The {rights.PlanName} plan's cloud limit is reached. Everything already in the cloud stays, and new changes wait on this PC. Deleting tasks, notes or pictures frees room."
+            : "Completed tasks count too. Deleting tasks, notes or pictures frees room."));
     }
 
     private static void SignIn(StackPanel page, CloudController cloud, Func<Task> redraw)
